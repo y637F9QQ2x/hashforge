@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+import pytest
+
+from hashforge.core import annotate as N
+from hashforge.core.annotate import (
+    MARKER,
+    ConstantRef,
+    ResolvedRef,
+    comment_line,
+    identify_report,
+    inline_label,
+    merge_comment,
+    resolution_report,
+    resolve_refs,
+    strip_comment,
+    table_report,
+)
+from hashforge.core.corpus import CorpusBuilder
+from hashforge.core.resolver import Match, Resolver
+from hashforge.core.scanner import TableEntry, TableHit
+from hashforge.core.solver import Identification
+
+LLA = Match("ror13_additive", "kernel32.dll!LoadLibraryA")
+GPA = Match("ror13", "kernel32.dll!GetProcAddress")
+
+
+def test_comment_line_format():
+    assert comment_line(0x0726774C, [LLA]) == (
+        "[HashForge] 0x0726774c = kernel32.dll!LoadLibraryA (ror13_additive)"
+    )
+    many = [Match("a", f"m.dll!f{i}") for i in range(6)]
+    line = comment_line(1, many, xor_key=0xAB)
+    assert line.endswith("(+2 more) [xor 0x000000ab]")
+    assert line.count("|") == 3
+    with pytest.raises(ValueError):
+        comment_line(1, [])
+
+
+def test_merge_comment_preserves_user_text_and_replaces_own_line():
+    first = comment_line(0x0726774C, [LLA])
+    assert merge_comment(None, first) == first
+    assert merge_comment("", first) == first
+    merged = merge_comment("analyst note\nsecond line", first)
+    assert merged == "analyst note\nsecond line\n" + first
+    updated = comment_line(0x0726774C, [LLA, GPA])
+    assert merge_comment(merged, updated) == "analyst note\nsecond line\n" + updated
+    other = comment_line(0x7802F749, [GPA])
+    both = merge_comment(merged, other)
+    assert both.splitlines()[-2:] == [first, other]
+    assert merge_comment(both, other) == both
+    duplicated = first + "\n" + first
+    assert merge_comment(duplicated, first) == first
+    with pytest.raises(ValueError):
+        merge_comment("x", "not ours")
+
+
+def test_strip_comment():
+    text = merge_comment("keep me", comment_line(1, [LLA]))
+    assert strip_comment(text) == "keep me"
+    assert strip_comment(comment_line(1, [LLA])) == ""
+    assert strip_comment(None) == ""
+    assert strip_comment("no hashforge here") == "no hashforge here"
+    assert MARKER == "[HashForge]"
+
+
+def test_inline_label():
+    assert inline_label([LLA]) == "kernel32!LoadLibraryA"
+    assert inline_label([Match("x", "ws2_32.drv!connect")]) == "ws2_32.drv!connect"
+    assert inline_label([Match("x", "bare")]) == "bare"
+    assert inline_label([LLA, Match("ror13", "kernelbase.dll!LoadLibraryA"), LLA]) == "kernel32!LoadLibraryA (+1)"
+    assert inline_label([Match("x", "m.dll!a*/b\x01\u00e9")]) == "m!a*_/b??"
+    with pytest.raises(ValueError):
+        inline_label([])
+
+
+def test_resolve_refs_deduplicates_and_drops_misses():
+    lookup = CorpusBuilder([("kernel32.dll", ["LoadLibraryA"])], ["ror13_additive"]).build_lookup()
+    resolver = Resolver(lookup)
+    refs = [
+        ConstantRef(0x401000, 0x0726774C, 0x401000, "f"),
+        ConstantRef(0x401000, 0x0726774C, 0x401000, "f", source="il"),
+        ConstantRef(0x401010, 0x12345678, 0x401000, "f"),
+        ConstantRef(0x401020, 0x0726774C, 0x401000, "f"),
+    ]
+    resolved = resolve_refs(refs, resolver)
+    assert [item.ref.address for item in resolved] == [0x401000, 0x401020]
+    assert resolved[0].matches == (Match("ror13_additive", "kernel32.dll!LoadLibraryA"),)
+
+
+def test_resolution_report(monkeypatch):
+    rows = [ResolvedRef(ConstantRef(0x1000 + i, 0x0726774C, 0x1000, "pipe|name"), (LLA, GPA)) for i in range(3)]
+    report = resolution_report("Title", rows)
+    assert report.startswith("# Title\n")
+    assert "3 constant(s) resolved." in report
+    assert "| 0x1000 | pipe\\|name | 0x0726774c | kernel32.dll!LoadLibraryA (+1) | ror13_additive |" in report
+    monkeypatch.setattr(N, "MAX_REPORT_ROWS", 2)
+    assert "1 more row(s) not shown." in resolution_report("Title", rows)
+    assert "| Address" not in resolution_report("Empty", [])
+
+
+def test_table_report(monkeypatch):
+    entries = tuple(TableEntry(4 * i, i, "ror13", f"k.dll!f{i}") for i in range(5))
+    hit = TableHit(offset=8, count=5, entries=entries, word_size=4)
+    report = table_report("Tables", [(0x402000, hit)])
+    assert "| 0x402008 | 5 | 4 | ror13 | k.dll!f0, k.dll!f1, k.dll!f2, ... |" in report
+    short = TableHit(offset=0, count=3, entries=entries[:3], word_size=8)
+    assert "k.dll!f2 |" in table_report("Tables", [(0, short)])
+    monkeypatch.setattr(N, "MAX_REPORT_ROWS", 1)
+    assert "1 more table(s) not shown." in table_report("Tables", [(0, hit), (0, short)])
+    assert "0 table(s) found." in table_report("None", [])
+
+
+def test_identify_report():
+    pairs = [("LoadLibraryA", 0xEC0E4E8E)]
+    report = identify_report(pairs, [Identification("ror13", "plain"), Identification("ror7_add", "ror", 7)])
+    assert "- `LoadLibraryA` = 0xec0e4e8e" in report
+    assert "| ror13 | plain |  | ror13 |" in report
+    assert "| ror7_add | ror | 7 |" in report
+    xor_report = identify_report(pairs * 2, [Identification("djb2", "xor", 0x10)])
+    assert "| djb2 | xor | 0x00000010 | djb2 ^ 0x00000010 |" in xor_report
+    none = identify_report(pairs, [])
+    assert "No algorithm explains all samples." in none and "at least two samples" in none
+    assert "at least two" not in identify_report(pairs * 2, [])
