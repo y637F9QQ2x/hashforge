@@ -64,6 +64,22 @@ def test_strip_comment():
     assert MARKER == "[HashForge]"
 
 
+@pytest.mark.parametrize("text", ["a\r\nb\n", "a\x1cb", "a b", "plain", "a\n", "\n", "a\n\nb", "x\r", "a\x0bb\x0cc\x85d"])
+def test_merge_and_strip_keep_the_analysts_text_exactly(text):
+    line = comment_line(0x0726774C, [LLA])
+    merged = merge_comment(text, line)
+    assert line in merged.split("\n")
+    assert strip_comment(merged) == text
+    assert strip_comment(text) == text
+    assert strip_comment(merge_comment(merged, comment_line(0x7802F749, [GPA]))) == text
+
+
+def test_merge_comment_keeps_a_trailing_newline_last():
+    line = comment_line(1, [LLA])
+    assert merge_comment("note\n", line) == "note\n" + line + "\n"
+    assert merge_comment("\n", line) == "\n" + line + "\n"
+
+
 def test_inline_label():
     assert inline_label([LLA]) == "kernel32!LoadLibraryA"
     assert inline_label([Match("x", "ws2_32.drv!connect")]) == "ws2_32.drv!connect"
@@ -97,6 +113,19 @@ def test_resolution_report(monkeypatch):
     monkeypatch.setattr(N, "MAX_REPORT_ROWS", 2)
     assert "1 more row(s) not shown." in resolution_report("Title", rows)
     assert "| Address" not in resolution_report("Empty", [])
+
+
+def test_report_cells_escape_markdown_from_the_binary():
+    hostile = ConstantRef(0x1000, 0x0726774C, 0x1000, "[Click](https://e.example/x)<b>&amp;")
+    report = resolution_report("Title", [ResolvedRef(hostile, (Match("a`b", "m.dll![x]\r\ny"),))])
+    row = next(line for line in report.splitlines() if line.startswith("| 0x1000 "))
+    cell = row.split(" | ")[1]
+    assert cell == "\\[Click\\](https://e.example/x)\\<b\\>\\&amp;"
+    assert "[" not in cell.replace("\\[", "")
+    assert "| m.dll!\\[x\\]  y | a\\`b |" in row
+    assert N._cell("kernel32.dll!LoadLibraryA") == "kernel32.dll!LoadLibraryA"
+    assert N._cell("ror13_additive") == "ror13_additive"
+    assert N._cell("back\\slash") == "back\\\\slash"
 
 
 def test_table_report(monkeypatch):

@@ -3,7 +3,8 @@
 Everything here is pure string manipulation so it can be tested without
 Binary Ninja.  HashForge comment lines always start with :data:`MARKER`;
 :func:`merge_comment` and :func:`strip_comment` only ever touch such lines and
-leave the analyst's own comment text untouched.
+leave the analyst's own comment text untouched (lines are split on ``\n``
+only, so other line breaks and a trailing newline are kept as they are).
 """
 
 from __future__ import annotations
@@ -86,6 +87,10 @@ def comment_line(value: int, matches: Sequence[Match], xor_key: int = 0) -> str:
     return text
 
 
+def _lines(text: Optional[str]) -> List[str]:
+    return text.split("\n") if text else []
+
+
 def merge_comment(existing: Optional[str], line: str) -> str:
     """Insert ``line`` into ``existing``, replacing an older line for the same value."""
     if not line.startswith(MARKER):
@@ -93,7 +98,7 @@ def merge_comment(existing: Optional[str], line: str) -> str:
     prefix = line.split("=", 1)[0]
     output: List[str] = []
     replaced = False
-    for current in (existing or "").splitlines():
+    for current in _lines(existing):
         if current.startswith(prefix):
             if not replaced:
                 output.append(line)
@@ -101,13 +106,16 @@ def merge_comment(existing: Optional[str], line: str) -> str:
             continue
         output.append(current)
     if not replaced:
-        output.append(line)
+        if output and output[-1] == "":
+            output.insert(len(output) - 1, line)  # keep the comment's trailing newline last
+        else:
+            output.append(line)
     return "\n".join(output)
 
 
 def strip_comment(existing: Optional[str]) -> str:
-    """Remove every HashForge line, keeping the rest of the comment."""
-    return "\n".join(line for line in (existing or "").splitlines() if not line.startswith(MARKER))
+    """Remove every HashForge line, keeping the rest of the comment exactly as it was."""
+    return "\n".join(line for line in _lines(existing) if not line.startswith(MARKER))
 
 
 def _sanitize_inline(text: str) -> str:
@@ -129,8 +137,15 @@ def inline_label(matches: Sequence[Match]) -> str:
     return _sanitize_inline(text)
 
 
+# Line breaks become spaces; ASCII punctuation that starts Markdown links, images,
+# autolinks, raw HTML, entities, code spans or table cells is backslash-escaped
+# (CommonMark allows escaping any ASCII punctuation), so names taken from the
+# binary or from a shared database are shown literally.
+_CELL_ESCAPES = str.maketrans({"\r": " ", "\n": " ", **{ch: "\\" + ch for ch in "\\`[]<>&|"}})
+
+
 def _cell(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+    return text.translate(_CELL_ESCAPES)
 
 
 def resolution_report(title: str, rows: Sequence[ResolvedRef]) -> str:

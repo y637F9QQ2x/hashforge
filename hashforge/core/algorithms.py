@@ -135,9 +135,9 @@ def block_api_module_bytes(module: HashInput) -> bytes:
     """Return the module-name bytes exactly as Metasploit ``block_api`` hashes them.
 
     ``block_api`` walks ``BaseDllName`` (UTF-16LE) for ``MaximumLength`` bytes,
-    i.e. including the two-byte terminator, and normalises each byte with
-    ``cmp al, 'a' / jl / sub al, 0x20``.  The comparison is signed, so only
-    bytes 0x61-0x7F are changed.
+    i.e. including the two-byte terminator, and subtracts 0x20 from every byte
+    that compares at or above ``'a'``.  The comparison is signed, so only bytes
+    0x61-0x7F are changed.
     """
     wide = widen(module) + b"\x00\x00"
     return bytes((b - 0x20) if 0x61 <= b <= 0x7F else b for b in wide)
@@ -149,7 +149,9 @@ def ror13_additive(name: HashInput, module: HashInput) -> int:
     The module part is :func:`block_api_module_bytes` (upper-cased UTF-16LE plus
     terminator) and the function name is hashed including its NUL terminator,
     which reproduces the constants used by Metasploit payloads, e.g.
-    ``ror13_additive("LoadLibraryA", "kernel32.dll") == 0x0726774C``.
+    ``ror13_additive("LoadLibraryA", "kernel32.dll") == 0x0726774C``.  It is
+    written from the published description of the hash; no Metasploit code is
+    used.
     """
     return (ror13(block_api_module_bytes(module)) + ror13(as_bytes(name) + b"\x00")) & MASK32
 

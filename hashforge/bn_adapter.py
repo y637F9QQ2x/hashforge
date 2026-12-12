@@ -9,6 +9,7 @@ hosts the inline :class:`HashConstantRenderer`.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import threading
 from dataclasses import dataclass, field
@@ -27,6 +28,9 @@ __all__ = [
     "LOGGER_NAME",
     "STATE_KEY",
     "INLINE",
+    "MAX_SCAN_ENTRIES",
+    "MAX_TOTAL_SCAN_BYTES",
+    "StoredStateError",
     "ResolveOptions",
     "ResolveResult",
     "ScanResult",
@@ -52,10 +56,18 @@ __all__ = [
 LOGGER_NAME = "HashForge"
 STATE_KEY = "hashforge.state"
 MAX_REGION_BYTES = 64 * 1024 * 1024
+#: Readable segment bytes one table scan reads in total.
+MAX_TOTAL_SCAN_BYTES = 512 * 1024 * 1024
+#: Hash-table entries one table scan reports in total (each gets a comment).
+MAX_SCAN_ENTRIES = 100_000
 PROGRESS_EVERY = 64
 
 #: Values resolved per open binary view; consulted by the inline renderer.
 INLINE = InlineRegistry()
+
+#: Serialises every load-modify-save of the per-view state, so two HashForge
+#: tasks never overwrite each other's records.
+_STATE_LOCK = threading.Lock()
 
 _CONSTANT_TOKENS = frozenset(
     {InstructionTextTokenType.IntegerToken, InstructionTextTokenType.PossibleAddressToken}
@@ -145,21 +157,37 @@ def collect_constants(func: object, use_il: bool = True) -> List[ConstantRef]:
 # persisted state and inline rendering
 # ---------------------------------------------------------------------------
 
-def load_state(bv: object) -> ResolvedState:
-    """Read the HashForge state stored in the view (empty when absent or corrupt)."""
+class StoredStateError(ParseError):
+    """The view holds HashForge state that cannot be read (corrupt, too large or from a newer version)."""
+
+
+def load_state(bv: object, strict: bool = False) -> ResolvedState:
+    """Read the HashForge state stored in the view.
+
+    Without ``strict`` a missing or unreadable state yields an empty state (and
+    a warning).  With ``strict`` only a missing state does; stored state that
+    cannot be read raises :class:`StoredStateError`, so callers that would save
+    a new state never overwrite records they could not read.
+    """
     try:
         raw = bv.query_metadata(STATE_KEY)  # type: ignore[attr-defined]
     except KeyError:
         return ResolvedState()
     except Exception as exc:
+        if strict:
+            raise StoredStateError(f"could not read stored state: {exc}") from None
         log("warn", f"could not read stored state: {exc}")
         return ResolvedState()
     if not isinstance(raw, str):
+        if strict:
+            raise StoredStateError("stored state has an unexpected type")
         log("warn", "ignoring stored state of unexpected type")
         return ResolvedState()
     try:
         return ResolvedState.from_json(raw)
     except ParseError as exc:
+        if strict:
+            raise StoredStateError(str(exc)) from None
         log("warn", f"ignoring corrupt stored state: {exc}")
         return ResolvedState()
 
@@ -179,15 +207,23 @@ def publish_inline(bv: object, state: ResolvedState, enabled: bool = True) -> No
 
 def restore_inline(bv: object, enabled: bool = True) -> int:
     """Reload inline labels from stored state (used when a database is reopened)."""
-    state = load_state(bv)
-    if state.values:
-        publish_inline(bv, state, enabled)
-    return len(state.values)
+    with _STATE_LOCK:
+        state = load_state(bv)
+        if state.values:
+            publish_inline(bv, state, enabled)
+        return len(state.values)
 
 
 def _undo_group(bv: object):
     transaction = getattr(bv, "undoable_transaction", None)
     return transaction() if transaction is not None else contextlib.nullcontext()
+
+
+def _warn_state_full(values: int, comments: int) -> None:
+    if comments:
+        log("warn", f"HashForge state is full; {comments} further comment(s) were not written")
+    if values:
+        log("warn", f"HashForge state is full; {values} resolved value(s) get no inline label")
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +243,7 @@ class ResolveResult:
     functions: int = 0
     comments: int = 0
     cancelled: bool = False
+    skipped: int = 0
 
 
 def resolve_functions(
@@ -219,8 +256,11 @@ def resolve_functions(
 ) -> ResolveResult:
     """Resolve constants of ``functions`` and annotate the hits.
 
-    Constants are collected first; comments are then written in one undo group
-    and the state is persisted in the view's metadata.
+    Constants are collected first; a function whose instructions or IL cannot
+    be read is skipped (counted in ``skipped``).  Comments are then written in
+    one undo group and the state is persisted in the view's metadata.  Raises
+    :class:`StoredStateError`, before anything is written, when the view holds
+    state that cannot be read.
     """
     result = ResolveResult()
     per_function: List[Tuple[object, List[ResolvedRef]]] = []
@@ -231,30 +271,45 @@ def resolve_functions(
             break
         if progress is not None and index % PROGRESS_EVERY == 0:
             progress(index, total)
-        resolved = resolve_refs(collect_constants(func, options.use_il), resolver)
+        try:
+            resolved = resolve_refs(collect_constants(func, options.use_il), resolver)
+        except Exception as exc:  # e.g. RecursionError from a deeply nested IL expression
+            result.skipped += 1
+            log("debug", f"skipped function at {func.start:#x}: {exc!r}")  # type: ignore[attr-defined]
+            continue
         result.functions += 1
         if resolved:
             per_function.append((func, resolved))
             result.resolved.extend(resolved)
     if progress is not None:
-        progress(result.functions, total)
+        progress(result.functions + result.skipped, total)
     if not per_function:
         return result
 
-    state = load_state(bv)
-    with _undo_group(bv):
-        for func, resolved in per_function:
-            for item in resolved:
-                state.record(item.ref.value, item.matches)
-                if not options.add_comments:
-                    continue
-                line = comment_line(item.ref.value, item.matches, resolver.xor_key)
-                address = item.ref.address
-                func.set_comment_at(address, merge_comment(func.get_comment_at(address), line))  # type: ignore[attr-defined]
-                state.record_comment(address, func.start)  # type: ignore[attr-defined]
-                result.comments += 1
-    save_state(bv, state)
-    publish_inline(bv, state, options.inline)
+    refused_values = set()
+    refused_comments = 0
+    with _STATE_LOCK:
+        state = load_state(bv, strict=True)
+        try:
+            with _undo_group(bv):
+                for func, resolved in per_function:
+                    for item in resolved:
+                        if not state.record(item.ref.value, item.matches):
+                            refused_values.add(item.ref.value)
+                        if not options.add_comments:
+                            continue
+                        address = item.ref.address
+                        # record first, so every comment written stays removable by "Clear"
+                        if refused_comments or not state.record_comment(address, func.start):  # type: ignore[attr-defined]
+                            refused_comments += 1
+                            continue
+                        line = comment_line(item.ref.value, item.matches, resolver.xor_key)
+                        func.set_comment_at(address, merge_comment(func.get_comment_at(address), line))  # type: ignore[attr-defined]
+                        result.comments += 1
+        finally:
+            save_state(bv, state)
+        publish_inline(bv, state, options.inline)
+    _warn_state_full(len(refused_values), refused_comments)
     return result
 
 
@@ -262,17 +317,46 @@ def resolve_functions(
 # table scanning
 # ---------------------------------------------------------------------------
 
-def iter_readable_regions(bv: object, max_bytes: int = MAX_REGION_BYTES) -> Iterator[Tuple[int, bytes]]:
-    """``(start, data)`` for every readable segment (each capped at ``max_bytes``)."""
+def _region_plan(
+    bv: object, max_bytes: int, max_total: int
+) -> Tuple[List[Tuple[object, int]], Optional[Tuple[object, int]]]:
+    """Readable segments to read with their capped lengths, and the first segment left out by ``max_total``."""
+    plan: List[Tuple[object, int]] = []
+    total = 0
     for segment in bv.segments:  # type: ignore[attr-defined]
         if not segment.readable:
             continue
         length = min(segment.length, max_bytes)
-        if segment.length > max_bytes:
-            log("warn", f"scanning only the first {max_bytes:#x} bytes of the segment at {segment.start:#x}")
+        if total + length > max_total:
+            return plan, (segment, total)
+        plan.append((segment, length))
+        total += length
+    return plan, None
+
+
+def iter_readable_regions(
+    bv: object, max_bytes: int = MAX_REGION_BYTES, max_total: Optional[int] = None
+) -> Iterator[Tuple[int, bytes]]:
+    """``(start, data)`` for every readable segment (each capped at ``max_bytes``).
+
+    Reading stops before the segment that would take the total past
+    ``max_total`` (default :data:`MAX_TOTAL_SCAN_BYTES`); a warning names it.
+    """
+    limit = MAX_TOTAL_SCAN_BYTES if max_total is None else max_total
+    plan, left_out = _region_plan(bv, max_bytes, limit)
+    for segment, length in plan:
+        if segment.length > max_bytes:  # type: ignore[attr-defined]
+            log("warn", f"scanning only the first {max_bytes:#x} bytes of the segment at {segment.start:#x}")  # type: ignore[attr-defined]
         data = bv.read(segment.start, length)  # type: ignore[attr-defined]
         if data:
-            yield segment.start, data
+            yield segment.start, data  # type: ignore[attr-defined]
+    if left_out is not None:
+        segment, read = left_out
+        log(
+            "warn",
+            f"stopped after {read:#x} bytes of readable segments (limit {limit:#x}); the segment at "
+            f"{segment.start:#x} and later ones were not scanned",  # type: ignore[attr-defined]
+        )
 
 
 @dataclass
@@ -290,36 +374,86 @@ def scan_view(
     add_comments: bool = True,
     inline: bool = True,
     should_cancel: Optional[ShouldCancel] = None,
+    progress: Optional[Progress] = None,
 ) -> ScanResult:
-    """Find hash tables in readable segments and comment every entry."""
+    """Find hash tables in readable segments and comment every entry.
+
+    At most :data:`MAX_SCAN_ENTRIES` table entries are reported.  Cancelling
+    keeps the tables found so far; they are annotated.  Raises
+    :class:`StoredStateError`, before anything is written, when the view holds
+    state that cannot be read.  ``progress(done, total)`` counts scanned bytes
+    over all segments and word sizes.
+    """
     result = ScanResult()
+    budget = MAX_SCAN_ENTRIES
+    plan, _ = _region_plan(bv, MAX_REGION_BYTES, MAX_TOTAL_SCAN_BYTES)
+    total = sum(length for _, length in plan) * len(word_sizes)
+    done_before = 0
+    used = 0
+
+    def cancelled() -> bool:
+        return should_cancel is not None and bool(should_cancel())
+
     for start, data in iter_readable_regions(bv):
         for word_size in word_sizes:
-            if should_cancel is not None and should_cancel():
+            if cancelled():
                 result.cancelled = True
                 break
-            for hit in scan_tables_with(data, word_size, resolver.resolve_word, min_run=min_run):
+            if used >= budget:
+                break
+            report = None
+            if progress is not None:
+                report = functools.partial(_report_scan, progress, done_before, total)
+            hits = scan_tables_with(
+                data, word_size, resolver.resolve_word, min_run=min_run, max_entries=budget - used,
+                should_stop=should_cancel, progress=report,
+            )
+            for hit in hits:
                 result.tables.append((start, hit))
-        if result.cancelled:
+                used += hit.count
+            done_before += len(data)
+            if progress is not None:
+                progress(min(done_before, total), total)
+            if cancelled():
+                result.cancelled = True
+                break
+        if result.cancelled or used >= budget:
             break
+    if used >= budget:
+        log("warn", f"stopped after {budget} hash-table entries; later tables were not scanned")
     if not result.tables:
         return result
-    state = load_state(bv)
-    with _undo_group(bv):
-        for start, hit in result.tables:
-            for entry in hit.entries:
-                matches = resolver.resolve(entry.value)  # non-empty: the scanner resolved this word
-                state.record(entry.value, matches)
-                if not add_comments:
-                    continue
-                address = start + entry.offset
-                line = comment_line(entry.value, matches, resolver.xor_key)
-                bv.set_comment_at(address, merge_comment(bv.get_comment_at(address), line))  # type: ignore[attr-defined]
-                state.record_comment(address, None)
-                result.comments += 1
-    save_state(bv, state)
-    publish_inline(bv, state, inline)
+
+    refused_values = set()
+    refused_comments = 0
+    with _STATE_LOCK:
+        state = load_state(bv, strict=True)
+        try:
+            with _undo_group(bv):
+                for start, hit in result.tables:
+                    for entry in hit.entries:
+                        matches = resolver.resolve(entry.value)  # non-empty: the scanner resolved this word
+                        if not state.record(entry.value, matches):
+                            refused_values.add(entry.value)
+                        if not add_comments:
+                            continue
+                        address = start + entry.offset
+                        # record first, so every comment written stays removable by "Clear"
+                        if refused_comments or not state.record_comment(address, None):
+                            refused_comments += 1
+                            continue
+                        line = comment_line(entry.value, matches, resolver.xor_key)
+                        bv.set_comment_at(address, merge_comment(bv.get_comment_at(address), line))  # type: ignore[attr-defined]
+                        result.comments += 1
+        finally:
+            save_state(bv, state)
+        publish_inline(bv, state, inline)
+    _warn_state_full(len(refused_values), refused_comments)
     return result
+
+
+def _report_scan(progress: Progress, done_before: int, total: int, done: int) -> None:
+    progress(min(done_before + done, total), total)
 
 
 # ---------------------------------------------------------------------------
@@ -345,25 +479,43 @@ def export_names(bv: object) -> List[str]:
     return names
 
 
-def clear_annotations(bv: object) -> int:
-    """Remove HashForge comment lines and stored state; returns comments changed."""
-    state = load_state(bv)
-    changed = 0
-    with _undo_group(bv):
-        for address, function_start in sorted(state.comments, key=lambda item: (item[0], item[1] or 0)):
-            target = bv
-            if function_start is not None:
-                func = bv.get_function_at(function_start)  # type: ignore[attr-defined]
-                if func is not None:
-                    target = func
-            existing = target.get_comment_at(address)  # type: ignore[attr-defined]
-            cleaned = strip_comment(existing)
-            if cleaned != (existing or ""):
-                target.set_comment_at(address, cleaned)  # type: ignore[attr-defined]
-                changed += 1
-    bv.remove_metadata(STATE_KEY)  # type: ignore[attr-defined]
-    INLINE.clear_view(view_key(bv))
-    return changed
+def clear_annotations(
+    bv: object,
+    should_cancel: Optional[ShouldCancel] = None,
+    progress: Optional[Progress] = None,
+) -> int:
+    """Remove HashForge comment lines and stored state; returns comments changed.
+
+    When ``should_cancel()`` returns True the function returns early and keeps
+    the stored state and the inline labels, so running it again finishes the
+    job (removing lines is idempotent).
+    """
+    with _STATE_LOCK:
+        state = load_state(bv)
+        records = sorted(state.comments, key=lambda item: (item[0], item[1] or 0))
+        total = len(records)
+        changed = 0
+        with _undo_group(bv):
+            for index, (address, function_start) in enumerate(records):
+                if should_cancel is not None and should_cancel():
+                    return changed
+                if progress is not None and index % PROGRESS_EVERY == 0:
+                    progress(index, total)
+                target = bv
+                if function_start is not None:
+                    func = bv.get_function_at(function_start)  # type: ignore[attr-defined]
+                    if func is not None:
+                        target = func
+                existing = target.get_comment_at(address)  # type: ignore[attr-defined]
+                cleaned = strip_comment(existing)
+                if cleaned != (existing or ""):
+                    target.set_comment_at(address, cleaned)  # type: ignore[attr-defined]
+                    changed += 1
+        if progress is not None:
+            progress(total, total)
+        bv.remove_metadata(STATE_KEY)  # type: ignore[attr-defined]
+        INLINE.clear_view(view_key(bv))
+        return changed
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +538,8 @@ if _RendererBase is not None and _IntegerType is not None:
             try:
                 if not INLINE.enabled or not INLINE.has_entries():
                     return False
+                if not INLINE.has_view(view_key(func.view)):  # type: ignore[attr-defined]
+                    return False  # nothing resolved in this view: leave its constants to the core
                 if _EnumerationType is not None and isinstance(type, _EnumerationType):
                     return False
                 return isinstance(type, _IntegerType) and type.width in (4, 8)  # type: ignore[attr-defined]

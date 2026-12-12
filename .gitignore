@@ -4,3 +4,5 @@ __pycache__/
 *.bndb
 dist/
 *.egg-info/
+.coverage
+htmlcov/

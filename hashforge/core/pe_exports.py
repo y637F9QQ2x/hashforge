@@ -9,22 +9,24 @@ the file is validated before use; malformed images raise :class:`ParseError`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from .binreader import Buffer, ByteReader
 from .errors import ParseError
 
-__all__ = ["PeExports", "parse_pe_exports", "MAX_EXPORT_NAMES", "MAX_NAME_LENGTH", "MAX_SECTIONS"]
+__all__ = ["PeExports", "parse_pe_exports", "MAX_EXPORT_NAMES", "MAX_NAME_LENGTH", "MAX_SECTIONS", "CHECK_EVERY"]
 
 MAX_EXPORT_NAMES = 0xFFFF          # name ordinals are 16-bit, so no valid image has more
 MAX_NAME_LENGTH = 1024
 MAX_DLL_NAME_LENGTH = 260
 MAX_SECTIONS = 96                  # PE/COFF specification limit
+CHECK_EVERY = 4096                 # names read between two calls of the ``check`` callback
 
 _PE32_MAGIC = 0x10B
 _PE32_PLUS_MAGIC = 0x20B
 _SECTION_HEADER_SIZE = 40
 _EXPORT_DIRECTORY_SIZE = 40
+_NAME_BYTES = bytes(range(0x21, 0x7F))  # printable ASCII without the space
 
 
 @dataclass(frozen=True)
@@ -71,13 +73,18 @@ class _RvaMapper:
 
 
 def _decode_name(raw: bytes) -> Optional[str]:
-    if not raw or any(b < 0x21 or b > 0x7E for b in raw):
+    # translate() deletes every allowed byte in C; anything left over is not allowed
+    if not raw or raw.translate(None, _NAME_BYTES):
         return None
     return raw.decode("ascii")
 
 
-def parse_pe_exports(data: Buffer) -> PeExports:
-    """Return the exported names of a PE image (an image without exports yields none)."""
+def parse_pe_exports(data: Buffer, *, check: Optional[Callable[[], None]] = None) -> PeExports:
+    """Return the exported names of a PE image (an image without exports yields none).
+
+    ``check()`` is called every :data:`CHECK_EVERY` names; it may raise to
+    abort the parse (for example when the user cancels).
+    """
     reader = ByteReader(data)
     if len(reader) < 0x40 or reader.bytes_at(0, 2) != b"MZ":
         raise ParseError("missing MZ header")
@@ -151,6 +158,8 @@ def parse_pe_exports(data: Buffer) -> PeExports:
     if name_count:
         table_offset = mapper.offset(names_rva, name_count * 4)
         for index in range(name_count):
+            if check is not None and index and index % CHECK_EVERY == 0:
+                check()
             entry_rva = reader.u32(table_offset + index * 4)
             try:
                 raw = reader.cstring(mapper.offset(entry_rva), MAX_NAME_LENGTH)

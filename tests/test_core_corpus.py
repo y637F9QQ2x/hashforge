@@ -6,9 +6,10 @@ import random
 
 import pytest
 
+from _vectors import METASPLOIT_BLOCK_API
 from hashforge.core import algorithms as A
 from hashforge.core import corpus as C
-from hashforge.core.bundled import load_bundled_exports
+from hashforge.core import jsonsafe
 from hashforge.core.corpus import CorpusBuilder, CorpusLookup
 from hashforge.core.dsl import compile_program
 from hashforge.core.errors import CorpusError, HashForgeError, ParseError
@@ -209,18 +210,45 @@ def test_reload_and_merge_keep_the_primary_label():
     assert reloaded.to_bytes() == original.to_bytes()
 
 
-def test_reload_and_merge_keep_label_order_of_bundled_names():
-    # forwarded exports (advapi32 -> kernel32 -> kernelbase) collide under every name-only algorithm
-    wanted = {"advapi32.dll", "kernel32.dll", "kernelbase.dll"}
-    modules = [(module, [name for name in names if name.startswith(("Reg", "Open"))])
-               for module, names in load_bundled_exports() if module in wanted]
-    original = CorpusBuilder(modules).build_lookup()
+def _forwarded_exports():
+    """Synthetic modules whose export names overlap, as forwarded exports do between system DLLs.
+
+    The same name in several modules collides under every algorithm that hashes the name only,
+    and each module lists its names in its own shuffled order.
+    """
+    rng = random.Random(0x5EED)
+    names = [f"Synth{kind}{index:03d}" for kind in ("Reg", "Open", "Query") for index in range(150)]
+    modules = []
+    for module in ("alpha.dll", "beta.dll", "gamma.dll"):
+        chosen = [name for name in names if rng.random() < 0.8]
+        rng.shuffle(chosen)
+        modules.append((module, chosen))
+    return modules
+
+
+def test_reload_and_merge_keep_label_order_of_colliding_names():
+    original = CorpusBuilder(_forwarded_exports()).build_lookup()
     keys = {(value, algorithm) for value, algorithm, _ in original.iter_entries()}
     assert sum(len(original.lookup_all(algorithm, value)) > 1 for value, algorithm in keys) > 1000
     for copy in (CorpusLookup.from_bytes(original.to_bytes()), CorpusLookup.merge([original, CorpusLookup.empty()])):
         assert copy.algorithms == original.algorithms
         # matches() lists every (algorithm, label) of a value: algorithm order and label order
         assert all(copy.matches(value) == original.matches(value) for value, _ in keys)
+
+
+@pytest.mark.parametrize("module, name, expected", METASPLOIT_BLOCK_API)
+def test_metasploit_constants_resolve_through_a_corpus(module, name, expected, metasploit_lookup):
+    assert f"{module}!{name}" in metasploit_lookup.lookup_all("ror13_additive", expected)
+
+
+@pytest.fixture(scope="module")
+def metasploit_lookup():
+    modules = {}
+    for module, name, _ in METASPLOIT_BLOCK_API:
+        modules.setdefault(module, []).append(name)
+    # unrelated names in the same modules must not disturb the lookup
+    extra = [(module, [f"Unrelated{index}" for index in range(200)]) for module in modules]
+    return CorpusBuilder(list(modules.items()) + extra, [A.get_algorithm("ror13_additive")]).build_lookup()
 
 
 def test_merge_can_leave_out_algorithms():
@@ -260,6 +288,10 @@ def test_from_mapping_accepts_short_and_uppercase_keys():
         ({"x": {}}, {"x": []}),
         ({"x": {}}, {"x": {"01": "a!b"}}),
         ({"x": {}}, {"x": {"01": [7]}}),
+        # a trailing newline must not slip through the name and key patterns
+        ({"ror13\n": {"ec0e4e8e": "k.dll!A"}}, None),
+        ({"ror13": {"ec0e4e8e\n": "k.dll!A"}}, None),
+        ({"x": {}}, {"x": {"01\n": ["a!b"]}}),
     ],
 )
 def test_from_mapping_rejects_malformed_tables(mapping, collisions):
@@ -425,6 +457,67 @@ def test_builder_label_cap(monkeypatch):
     monkeypatch.setattr(C, "MAX_LABELS", 2)
     with pytest.raises(CorpusError):
         CorpusBuilder([("a.dll", ["x", "y", "z"])])
+
+
+def test_exports_writer_enforces_the_reader_caps(monkeypatch):
+    modules = [("a.dll", ["x", "y"]), ("b.dll", ["z"])]
+    expected = [("a.dll", ["x", "y"]), ("b.dll", ["z"])]
+    text_length = len(gzip.decompress(C.encode_exports(modules)))
+    monkeypatch.setattr(C, "MAX_LABELS", 2)
+    with pytest.raises(CorpusError, match="export names"):
+        C.encode_exports(modules)
+    monkeypatch.setattr(C, "MAX_LABELS", 3)
+    assert C.decode_exports(C.encode_exports(modules)) == expected
+    monkeypatch.setattr(C, "MAX_MODULES", 1)
+    with pytest.raises(CorpusError, match="modules"):
+        C.encode_exports(modules)
+    monkeypatch.setattr(C, "MAX_MODULES", 2)
+    assert C.decode_exports(C.encode_exports(modules)) == expected
+    monkeypatch.setattr(C, "MAX_DECOMPRESSED_BYTES", text_length - 1)
+    with pytest.raises(CorpusError, match="exceed"):
+        C.encode_exports(modules)
+    monkeypatch.setattr(C, "MAX_DECOMPRESSED_BYTES", text_length)
+    blob = C.encode_exports(modules)  # exactly at the cap
+    assert C.decode_exports(blob, max_decompressed=C.MAX_DECOMPRESSED_BYTES) == expected
+    monkeypatch.setattr(C, "MAX_COMPRESSED_BYTES", len(blob) - 1)
+    with pytest.raises(CorpusError, match="compressed"):
+        C.encode_exports(modules)
+
+
+def test_hashdb_writer_enforces_the_reader_caps(monkeypatch):
+    lookup = CorpusBuilder(MODULES, ["ror13"]).build_lookup()
+    entries, labels = len(lookup), len(set(label for _, _, label in lookup.iter_entries()))
+    text_length = len(gzip.decompress(lookup.to_bytes()))
+    monkeypatch.setattr(C, "MAX_ENTRIES", entries - 1)
+    with pytest.raises(CorpusError, match="entries"):
+        lookup.to_bytes()
+    monkeypatch.setattr(C, "MAX_ENTRIES", entries)
+    monkeypatch.setattr(C, "MAX_LABELS", labels - 1)
+    with pytest.raises(CorpusError, match="labels"):
+        lookup.to_bytes()
+    monkeypatch.setattr(C, "MAX_LABELS", labels)
+    assert sorted(CorpusLookup.from_bytes(lookup.to_bytes()).iter_entries()) == sorted(lookup.iter_entries())
+    monkeypatch.setattr(C, "MAX_DECOMPRESSED_BYTES", text_length - 1)
+    with pytest.raises(CorpusError, match="exceed"):
+        lookup.to_bytes()
+    monkeypatch.setattr(C, "MAX_DECOMPRESSED_BYTES", text_length)
+    blob = lookup.to_bytes()
+    restored = CorpusLookup.from_bytes(blob, max_decompressed=C.MAX_DECOMPRESSED_BYTES)
+    assert sorted(restored.iter_entries()) == sorted(lookup.iter_entries())
+
+
+def test_dense_exports_document_is_refused_before_parsing(monkeypatch):
+    text = '{"format":"hashforge-exports","version":1,"modules":{' + '"a":[],' * 70000 + '"b":[]}}'
+    blob = gzip.compress(text.encode(), mtime=0)
+    monkeypatch.setattr(jsonsafe, "json", None)  # any attempt to parse would fail with AttributeError
+    with pytest.raises(CorpusError, match="objects and arrays"):
+        C.decode_exports(blob)
+
+
+def test_dense_hash_database_is_refused():
+    text = '{"format":"hashforge-hashdb","version":1,"algorithms":{"x":{}},"pad":[' + "[]," * 100000 + "[]]}"
+    with pytest.raises(CorpusError, match="objects and arrays"):
+        CorpusLookup.from_bytes(gzip.compress(text.encode(), mtime=0))
 
 
 # --------------------------------------------------------------------------- fuzzing

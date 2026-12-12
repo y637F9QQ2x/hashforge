@@ -9,8 +9,10 @@ resolved name next to the constant in decompiled code, for example:
 eax = sub_401000(0x726774c /* kernel32!LoadLibraryA */);
 ```
 
-Everything runs locally. HashForge ships its own export-name corpus, computes
-the hashes itself and never accesses the network.
+Everything runs locally. HashForge computes the hashes itself, from export
+names that you add from DLLs on your own system, and never accesses the
+network. It ships no export names of its own (see
+[Corpus and data files](#corpus-and-data-files)).
 
 ## Contents
 
@@ -26,7 +28,8 @@ the hashes itself and never accesses the network.
 - [Limitations](#limitations)
 - [Tests](#tests)
 - [Repository layout](#repository-layout)
-- [Credits and license](#credits-and-license)
+- [Prior art](#prior-art)
+- [License](#license)
 
 ## Features
 
@@ -47,9 +50,9 @@ the hashes itself and never accesses the network.
 - Identifies the algorithm behind known `name=hash` samples, including a
   32-bit XOR or additive key (needs two or more samples) and the rotation
   count of generic `h = ror(h, n) + c` hashes.
-- Builds the corpus offline: the bundled names of 67 Windows DLLs, plus names
-  added from the open binary's exports or from a folder of DLLs, which are read
-  with HashForge's own PE export-table parser.
+- Builds its corpus offline from names you add: the exports of the open
+  binary, or of every DLL in a folder, read with HashForge's own PE
+  export-table parser.
 - Exports the computed hash database to a `.json.gz` file that can be loaded
   again, for example on an air-gapped machine.
 - Stores what was resolved in the analysis database, so inline rendering comes
@@ -72,31 +75,47 @@ restart Binary Ninja. The name of the folder does not matter.
 
 ## Usage
 
-All commands are in the `Plugins > HashForge` menu.
+All commands are in the `Plugins > HashForge` menu. Every command runs its
+work in a background task, after any dialog it shows. While the corpus is
+empty, the resolve, scan and export commands say so and change nothing.
 
 | Command | What it does |
 |---|---|
-| Resolve API hashes in all functions | Resolves constants in every function, adds comments, shows a report (UI only). Runs as a cancellable background task. |
-| Resolve API hashes in current function | The same for the selected function. |
-| Scan data for hash tables | Scans readable segments for hash tables and comments every entry. |
-| Identify hash algorithm... | Asks for samples such as `LoadLibraryA=0x0726774C, GetProcAddress=0x7802F749` and reports which algorithm, key or rotation explains all of them. |
-| Corpus > Add exports of this binary | Adds the exported names of the open binary (for example a DLL from the analysed system) to the user corpus. |
-| Corpus > Import exports from DLL folder... | Reads the export tables of every `.dll`, `.exe`, `.sys`, `.drv`, `.ocx`, `.cpl` and `.efi` file in a folder (not recursive) and adds the names to the user corpus. At most 16,384 files are read, in name order; a warning is logged when the folder holds more. |
-| Corpus > Export hash database... | Writes the hash lookup for the enabled algorithms to a `.json.gz` file. |
-| Clear HashForge annotations | Removes the HashForge comment lines and the stored state from the binary. |
+| `Plugins > HashForge > Resolve API hashes in all functions` | Resolves constants in every function, adds comments, shows a report (UI only). A function whose instructions or IL cannot be read is skipped and counted in the log. |
+| `Plugins > HashForge > Resolve API hashes in current function` | The same for the selected function. |
+| `Plugins > HashForge > Scan data for hash tables` | Scans readable segments for hash tables and comments every entry. Progress is shown as a percentage; cancelling keeps and annotates the tables found so far. |
+| `Plugins > HashForge > Identify hash algorithm...` | Asks for samples such as `LoadLibraryA=0x0726774C, GetProcAddress=0x7802F749` and reports which algorithm, key or rotation explains all of them. |
+| `Plugins > HashForge > Corpus > Add exports of this binary` | Adds the exported names of the open binary (for example a DLL from the analysed system) to the user corpus. |
+| `Plugins > HashForge > Corpus > Import exports from DLL folder...` | Reads the export tables of every `.dll`, `.exe`, `.sys`, `.drv`, `.ocx`, `.cpl` and `.efi` file in a folder (not recursive) and adds the names to the user corpus. At most 16,384 files are read, in name order; a warning is logged when the folder holds more. |
+| `Plugins > HashForge > Corpus > Export hash database...` | Writes the hash lookup for the enabled algorithms to a `.json.gz` file. |
+| `Plugins > HashForge > Clear HashForge annotations` | Removes the HashForge comment lines and the stored state from the binary. If it is cancelled, the stored state is kept; run it again to finish. |
 
 A typical session:
 
-1. Open the sample and run **Resolve API hashes in all functions**.
-2. If nothing resolves but you know (for example from a debugger) which API
+1. Once, build the corpus from DLLs of the system the sample targets: run
+   **Import exports from DLL folder...** on a folder of DLLs, or open a DLL
+   and run **Add exports of this binary**. The names are kept in the user
+   corpus for later sessions.
+2. Open the sample and run **Resolve API hashes in all functions**.
+3. If nothing resolves but you know (for example from a debugger) which API
    one constant stands for, run **Identify hash algorithm...** with that
    `name=hash` pair; add a second pair to detect an XOR or additive key. Put a
    reported XOR key into the `hashforge.xorKey` setting and resolve again.
-3. Run **Scan data for hash tables** to find arrays of hashes in data.
+   Identification needs no corpus.
+4. Run **Scan data for hash tables** to find arrays of hashes in data.
 
-The first command after starting Binary Ninja hashes every corpus name with
-every enabled algorithm (about 23,000 names; a few seconds with all 22
-algorithms). The result is cached until the settings or a corpus file change.
+A folder holding only the DLLs you need (for example copies of
+`kernel32.dll`, `ntdll.dll`, `ws2_32.dll`, `wininet.dll` and `advapi32.dll`)
+keeps the corpus small and fast. Importing a whole Windows system folder
+(several thousand files, more than 100,000 names) also works, but reading the
+files can take minutes, depending on the disk and on any on-access virus
+scanner; the task shows its progress and can be cancelled.
+
+The first command after starting Binary Ninja, and the first after the corpus
+changes, hashes every corpus name with every enabled algorithm. This takes
+seconds for a few thousand names and can take tens of seconds for a whole
+system folder with all 22 algorithms. The result is cached until the settings
+or a corpus file change.
 
 ## Configuration
 
@@ -110,11 +129,14 @@ per project or per database).
 | `hashforge.xorKey` | empty | 32-bit key XORed into every constant before lookup (`0x` hex or decimal). |
 | `hashforge.minValue` | 65536 | Constants below this value are never treated as hashes. |
 | `hashforge.minTableRun` | 3 | Minimum number of consecutive distinct known hashes that form a table. |
-| `hashforge.useBundledCorpus` | true | Use the bundled export names. |
 | `hashforge.extraDatabases` | empty | Paths of hash database files (written by **Export hash database...**) to load as well. Built-in algorithms that `hashforge.algorithms` leaves out are ignored in these files too. |
 | `hashforge.addComments` | true | Write comments at resolved constants and table entries. |
 | `hashforge.inlineRendering` | true | Render resolved names in High Level IL. A change takes effect the next time a HashForge command runs or a database is opened. |
 | `hashforge.scanIL` | true | Also look at Medium Level IL constants, which finds values that are built by more than one instruction. |
+
+Earlier releases also had a `hashforge.useBundledCorpus` setting. It is no
+longer read, because HashForge no longer ships a corpus; names already in the
+user corpus, and stored per-binary state, are kept as they are.
 
 Constants are compared as unsigned 32-bit values; negative 32-bit values and
 64-bit sign extensions of 32-bit values are accepted. A few common sentinel
@@ -182,18 +204,25 @@ log and ignored.
 
 ## Corpus and data files
 
-- Bundled corpus: `hashforge/data/exports.json.gz`, the export names of 67
-  Windows DLLs (22,985 names). How it was generated is described in
-  `hashforge/data/PROVENANCE.md`; `tools/gen_corpus.py` regenerates it from
-  any folder of DLLs.
+- HashForge ships no export names and no other data files. Windows export
+  names are read from DLLs that you supply, on your own machine; HashForge
+  never sends them anywhere.
 - User corpus: `<Binary Ninja user folder>/hashforge/user_exports.json.gz`,
-  created by the two corpus commands. Names are merged with the bundled ones.
+  created by the two corpus commands. It is the only source of names that
+  HashForge hashes itself.
 - Hash database (`hashforge-hashdb` JSON, gzip-compressed): written by
   **Export hash database...** and loaded through `hashforge.extraDatabases`.
   It maps every hash of every algorithm to `module!export`, keeping all names,
-  in their original order, when two collide.
+  in their original order, when two collide. A user corpus or hash database
+  holds names read from the DLLs you imported; whether you may share such a
+  file with others depends on where those DLLs came from.
 - Per-binary state: stored as database metadata under the key
   `hashforge.state` (resolved values and the addresses that got a comment).
+  If the stored state cannot be read (for example because a newer HashForge
+  wrote it), the resolve and scan commands report this and change nothing;
+  **Clear HashForge annotations** resets it. The state holds at most 1,000,000
+  comment addresses, 500,000 values and 32 MiB of text; when it is full, the
+  remaining comments are not written and a warning is logged.
 
 ## Security
 
@@ -202,10 +231,12 @@ log and ignored.
   the settings. PE files, corpus files, hash databases and the stored state
   are parsed with explicit bounds checks and hard limits (for example 64 MiB
   decompressed for corpus files, 65,535 export names per PE file, rejection of
-  over-long JSON numbers and deep nesting). Malformed input raises a single
-  error type that is reported in the log.
-- Corpus and database files are written atomically (temporary file, then
-  rename).
+  over-long JSON numbers, deep nesting and documents with more objects and
+  arrays than a valid file can hold). Only regular files are read. Malformed
+  input raises a single error type that is reported in the log.
+- Corpus and database files are written atomically (`<name>.tmp`, then
+  rename), and only when the result can be loaded again: a corpus or database
+  that would exceed the loaders' limits is refused and the old file is kept.
 
 ## Limitations
 
@@ -219,13 +250,24 @@ log and ignored.
   coincidental match; check results that look out of place. Resolution is
   limited to values of at least `hashforge.minValue`.
 - Inline rendering covers High Level IL and its language views. Disassembly,
-  Low Level IL and Medium Level IL show the comments.
-- The bundled corpus comes from a single Windows build (10.0.26300, x64). Use
-  the corpus commands to add other DLLs or versions.
-- The table scanner reads at most 64 MiB of each segment, and only words at
-  offsets that are a multiple of the word size (4 or 8) from the segment
-  start. A table at an unaligned offset, as hand-written shellcode sometimes
-  places it, is not found.
+  Low Level IL and Medium Level IL show the comments. Constants that Binary
+  Ninja renders as pointers, or whose expression type is a named type (for
+  example a DWORD typedef) instead of a plain 4- or 8-byte integer, get the
+  comment but no inline label.
+- HashForge ships no export-name corpus, so nothing resolves until you add
+  names with the corpus commands or load a hash database. Earlier releases
+  bundled the export names of 67 Windows DLLs; that file was removed because
+  it was derived from Microsoft's binaries and its license could not be
+  stated with certainty.
+- The table scanner reads at most 64 MiB of each segment and 512 MiB of
+  segments in total (a warning names the first segment left out), and only
+  words at offsets that are a multiple of the word size (4 or 8) from the
+  segment start. A table at an unaligned offset, as hand-written shellcode
+  sometimes places it, is not found.
+- One table is reported with at most 4,096 entries; a longer run continues as
+  the next table, which starts where the previous one ends. One scan reports
+  at most 100,000 table entries; when it stops there, a warning says that
+  later tables were not scanned.
 - Undo removes the comments of a command but not the stored state, so inline
   labels stay until **Clear HashForge annotations** is run.
 
@@ -234,16 +276,25 @@ log and ignored.
 Run from the repository root:
 
 ```
-python -m pip install pytest
-python -m pytest tests/ -v
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
+
+`python -m coverage report` fails when line and branch coverage of
+`hashforge/core` drops below 90%. Optional environment variables:
+
+| Variable | Effect |
+|---|---|
+| `HASHFORGE_REAL_BINARIES=1` | Also parses the local `kernel32.dll` (`%SystemRoot%\System32`) with the PE export parser. Skipped by default, because the result depends on the machine. |
+| `BN_INSTALL_DIR=<folder>` | Binary Ninja installation whose Python API sources `tests/test_api_conformance.py` checks (found automatically in the usual install folders). |
 
 The tests need only the standard library and pytest. Binary Ninja itself is
 replaced by a stub of its Python API (`tests/fake_binaryninja`), so no license
 is required. The suite covers:
 
 - known-answer vectors for every algorithm family and the 24 Metasploit
-  constants, also resolved through the bundled corpus;
+  constants, also resolved through a corpus built by the test;
 - DSL programs that must equal the built-in algorithms, rejection of invalid
   programs, the step limit, and fuzzing with 2,500 random sources in each of
   three generators;
@@ -252,15 +303,18 @@ is required. The suite covers:
 - the table scanner on crafted buffers (alignment, endianness, 64-bit slots,
   run splitting) and 2,000 random buffers;
 - the PE export parser on generated PE32 and PE32+ images, malformed images,
-  the local `kernel32.dll` when present, and 3,000 mutated images;
+  3,000 mutated images, and the local `kernel32.dll` when
+  `HASHFORGE_REAL_BINARIES=1` is set;
 - corpus and hash-database encoding, decoding, caps and 2,500 mutated blobs
   for each format, plus 2,500 mutated state documents, and the order of
   colliding labels after a reload or a merge;
 - the Binary Ninja glue against the stub: commands, settings, background
   tasks, comments, undo grouping, metadata, the constant renderer, and
   registration of the folder under a random package name;
-- static rules: relative imports only, standard-library-only core, no
-  `eval`/`exec`/network/process modules, Python 3.10 compatible syntax;
+- static rules: relative imports only, standard-library-only core without
+  file access, no `eval`/`exec`/network/process modules, Python 3.10
+  compatible syntax, and no data files in the package or the tests (every test
+  input is generated by the tests);
 - `plugin.json` fields and the license text.
 
 `tests/test_api_conformance.py` additionally parses the Python API sources of
@@ -273,11 +327,6 @@ Not covered: the plugin has not been run inside a live Binary Ninja session by
 the test suite. Menus, the settings UI and on-screen inline rendering are
 exercised only against the stub and the API sources.
 
-Last local run for this release (Windows 11, Binary Ninja 6.0 API sources
-present): 734 passed on each of Python 3.10.22, 3.11.18, 3.12.16, 3.13.18 and
-3.14.6; without an installation the API conformance module is skipped (615
-passed, 1 skipped). Line and branch coverage of the package is 99%.
-
 ## Repository layout
 
 ```
@@ -286,7 +335,8 @@ plugin.json              extension manifest
 hashforge/
   plugin.py              settings, commands, background tasks
   bn_adapter.py          Binary Ninja glue and the constant renderer
-  core/                  standard-library-only logic
+  fileio.py              size-capped reads, atomic writes, DLL folder listing
+  core/                  standard-library-only logic (no file I/O)
     algorithms.py        hash functions and the algorithm registry
     corpus.py            export-name corpus and hash database
     dsl.py               custom algorithm language
@@ -297,17 +347,59 @@ hashforge/
     annotate.py          comments, labels and reports
     state.py             per-binary stored state
     config.py            settings and prompt parsing
-    binreader.py, jsonsafe.py, fileio.py, bundled.py, errors.py
-  data/                  bundled corpus and its provenance
+    binreader.py, jsonsafe.py, errors.py
 tests/                   pytest suite and the Binary Ninja stub
-tools/gen_corpus.py      regenerates the bundled corpus (not used at run time)
 ```
 
-## Credits and license
+## Prior art
 
-MIT License, copyright (c) 2026 y637F9QQ2x. See `LICENSE`.
+HashForge follows a path that others opened first, and we are sincerely
+grateful to them for sharing their work. The tools below are more mature, and
+HashDB in particular knows far more algorithms; HashForge is a modest,
+independent helper that covers only part of the same ground.
 
-The `ror13_additive` algorithm reproduces the hash used by the `block_api`
-stub of the Metasploit Framework; no Metasploit code is included. HashForge is
-not affiliated with Vector 35 or Microsoft. Binary Ninja is a trademark of
+- [HashDB for IDA](https://github.com/OALabs/hashdb-ida) by OALabs
+  (BSD-3-Clause), together with the HashDB lookup service and its
+  community-maintained collection of hash algorithms, resolves hashes from IDA
+  Pro, hunts for the algorithm behind a hash, applies XOR keys and resolves
+  whole tables of hashes.
+- [HashDB for Binary Ninja](https://github.com/cxiao/hashdb_bn)
+  (`cxiao/hashdb_bn`, BSD-3-Clause), maintained by cxiao as a fork of
+  [OALabs/hashdb-bn](https://github.com/OALabs/hashdb-bn), which Vector 35
+  originally wrote, brings HashDB lookups to Binary Ninja.
+- `shellcode_hashes` in [flare-ida](https://github.com/mandiant/flare-ida) by
+  Mandiant (Apache-2.0) builds a database of precomputed API-name hashes and
+  searches IDA Pro databases for them.
+- The `ror13_additive` algorithm, and the 24 known-answer constants the tests
+  check it against, come from the `block_api` routine by Stephen Fewer in the
+  [Metasploit Framework](https://github.com/rapid7/metasploit-framework)
+  (Rapid7, BSD-3-Clause).
+- The other hash functions are the published work of their authors: djb2 by
+  Daniel J. Bernstein; FNV by Glenn Fowler, Landon Curt Noll and Kiem-Phong Vo
+  (public domain); the hash of sdbm, the public-domain database library by
+  Ozan Yigit; and the one-at-a-time hash by Bob Jenkins. CRC-32 is computed
+  with Python's `zlib` module.
+
+HashForge's own scope is narrow: it works offline from export names that you
+read from DLLs on your own system, accepts custom algorithms written in a
+small language, can solve an XOR or additive key or a rotation count from
+known samples, and labels resolved constants inline in High Level IL through
+Binary Ninja's constant renderer.
+
+No code from these projects is used; this implementation follows the public
+PE format documentation and the published descriptions of the hash
+algorithms. HashForge is not affiliated with or endorsed by OALabs, cxiao,
+Vector 35, Mandiant, Rapid7, the Metasploit project or the authors named
+above.
+
+## License
+
+HashForge contains no third-party code and no third-party data files; the
+known-answer constants in the tests are credited under [Prior art](#prior-art).
+The Binary Ninja stub used by the tests (`tests/fake_binaryninja`) follows only
+the names, parameter names and enum values of the Binary Ninja Python API (MIT
+License, Copyright (c) Vector 35 Inc.) and contains no code from it. HashForge
+is not affiliated with Vector 35 or Microsoft. Binary Ninja is a trademark of
 Vector 35 Inc.; Windows is a trademark of Microsoft Corporation.
+
+MIT, see [LICENSE](LICENSE).

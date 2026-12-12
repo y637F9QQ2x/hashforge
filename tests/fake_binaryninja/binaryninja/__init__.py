@@ -1,10 +1,13 @@
 """Minimal stand-in for the Binary Ninja Python API, used only by the tests.
 
-Only the names HashForge touches exist here.  Signatures and enum values are
-copied from the Binary Ninja 6.0 Python API (``tests/test_api_conformance.py``
-checks them against a local installation when one is available).  State that
-tests inspect (registered commands, log lines, reports, prompts) is recorded
-on module-level lists/classes; call :func:`_reset` between tests.
+Only the names HashForge touches exist here, written for these tests.  Their
+names, parameter names and enum values follow the public interface of the
+Binary Ninja 6.0 Python API (MIT License, Copyright (c) Vector 35 Inc.), so the
+plugin can run against the stub; ``tests/test_api_conformance.py`` checks them
+against a local installation when one is available.  No implementation code
+from that API is used.  State that tests inspect (registered commands, log
+lines, reports, prompts) is recorded on module-level lists/classes; call
+:func:`_reset` between tests.
 """
 
 from __future__ import annotations
@@ -45,7 +48,7 @@ def log_error(text: Any, logger: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
-# enums (values copied from binaryninja/enums.py)
+# enums (member values as published in the API's enums module)
 # ---------------------------------------------------------------------------
 
 
@@ -491,20 +494,25 @@ class MediumLevelILInstruction:
         self.address = address
         self.operands = list(operands)
 
-    @property
-    def detailed_operands(self) -> List[Tuple[str, Any, str]]:
-        return [(f"op{index}", op, "expr") for index, op in enumerate(self.operands)]
-
     def traverse(self, cb: Callable[..., Any], *args: Any, **kwargs: Any) -> Iterator[Any]:
-        result = cb(self, *args, **kwargs)
-        if result is not None:
-            yield result
-        for _, op, _ in self.detailed_operands:
-            if isinstance(op, MediumLevelILInstruction):
-                yield from op.traverse(cb, *args, **kwargs)
-            elif isinstance(op, list) and all(isinstance(item, MediumLevelILInstruction) for item in op):
-                for item in op:
-                    yield from item.traverse(cb, *args, **kwargs)
+        """Yield every non-None ``cb(node, *args, **kwargs)``, visiting a node before its operands.
+
+        This matches the documented behaviour of the real method (a depth-first walk over the
+        expression tree); an operand list is walked only when it holds expressions only.
+        """
+        pending: List[MediumLevelILInstruction] = [self]
+        while pending:
+            node = pending.pop()
+            outcome = cb(node, *args, **kwargs)
+            if outcome is not None:
+                yield outcome
+            children: List[MediumLevelILInstruction] = []
+            for operand in node.operands:
+                if isinstance(operand, MediumLevelILInstruction):
+                    children.append(operand)
+                elif isinstance(operand, list) and all(isinstance(entry, MediumLevelILInstruction) for entry in operand):
+                    children.extend(operand)
+            pending.extend(reversed(children))
 
 
 class MediumLevelILConstBase(MediumLevelILInstruction, Constant):
@@ -536,10 +544,6 @@ class MediumLevelILFunction:
     @property
     def instructions(self) -> Iterator[MediumLevelILInstruction]:
         yield from self._instructions
-
-    def traverse(self, cb: Callable[..., Any], *args: Any, **kwargs: Any) -> Iterator[Any]:
-        for instr in self.instructions:
-            yield from instr.traverse(cb, *args, **kwargs)
 
 
 class HighLevelILFunction:

@@ -1,7 +1,8 @@
 """Known-answer vectors shared by several test modules."""
 
-# Metasploit block_api constants as they appear in the payload sources
-# (e.g. ``push 0x0726774C ; hash( "kernel32.dll", "LoadLibraryA" )``).
+# Hash values of the ``block_api`` routine by Stephen Fewer in the Metasploit Framework
+# (Rapid7, BSD-3-Clause), as published in its Windows payload sources.  Only these
+# (module, function, hash) facts are used, as known answers; no Metasploit code is.
 METASPLOIT_BLOCK_API = [
     ("kernel32.dll", "LoadLibraryA", 0x0726774C),
     ("kernel32.dll", "GetProcAddress", 0x7802F749),

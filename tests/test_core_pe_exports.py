@@ -114,6 +114,53 @@ def test_rva_mapper_rejects_negative_ranges():
             mapper.offset(rva, size)
 
 
+def _old_decode_name(raw: bytes):
+    """The original, byte-by-byte version of ``_decode_name`` (reference for the C-level check)."""
+    if not raw or any(b < 0x21 or b > 0x7E for b in raw):
+        return None
+    return raw.decode("ascii")
+
+
+def test_decode_name_matches_the_byte_by_byte_check():
+    for value in range(256):
+        assert P._decode_name(bytes([value])) == _old_decode_name(bytes([value])), value
+    assert P._decode_name(b"") is None
+    rng = random.Random(0xDEC)
+    for _ in range(2000):
+        if rng.random() < 0.5:
+            raw = bytes(rng.randrange(0x21, 0x7F) for _ in range(rng.randrange(1, 40)))
+            if rng.random() < 0.5:
+                position = rng.randrange(len(raw))
+                raw = raw[:position] + bytes([rng.randrange(256)]) + raw[position + 1:]
+        else:
+            raw = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 40)))
+        assert P._decode_name(raw) == _old_decode_name(raw), raw
+
+
+def test_check_is_called_while_reading_many_names():
+    count = P.CHECK_EVERY * 2 + 5
+    image = build_pe([b"N%d" % index for index in range(count)])
+    calls = []
+    exports = parse_pe_exports(image.bytes(), check=lambda: calls.append(None))
+    assert len(exports.names) == count
+    assert len(calls) == 2
+    assert parse_pe_exports(build_pe().bytes(), check=lambda: calls.append(None)).names  # few names: no call
+    assert len(calls) == 2
+
+    class Stop(Exception):
+        pass
+
+    def abort():
+        raise Stop()
+
+    with pytest.raises(Stop):
+        parse_pe_exports(image.bytes(), check=abort)
+
+
+@pytest.mark.skipif(
+    os.environ.get("HASHFORGE_REAL_BINARIES") != "1",
+    reason="opt-in: parses an uncontrolled system binary (set HASHFORGE_REAL_BINARIES=1)",
+)
 def test_real_system_dll_when_available():
     path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "kernel32.dll")
     if not os.path.isfile(path):

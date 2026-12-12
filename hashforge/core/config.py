@@ -21,7 +21,7 @@ __all__ = [
     "MAX_PAIR_TEXT",
 ]
 
-CUSTOM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,47}$")
+CUSTOM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,47}$")  # use fullmatch: "$" also matches before a final newline
 _U32_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]{1,8}|[0-9]{1,10})$")
 _SEPARATORS_RE = re.compile(r"[,;\s]+")
 MAX_PAIRS = 64
@@ -33,7 +33,7 @@ def parse_u32(text: str, what: str = "value") -> int:
     if not isinstance(text, str):
         raise ParseError(f"{what} must be text")
     stripped = text.strip()
-    if not _U32_RE.match(stripped):
+    if not _U32_RE.fullmatch(stripped):
         raise ParseError(f"invalid {what} {text!r}: use 0x-prefixed hex or decimal")
     value = int(stripped, 0) if stripped[:2].lower() == "0x" else int(stripped, 10)
     if value > MASK32:
@@ -70,7 +70,7 @@ def parse_custom_algorithms(
         if not separator:
             errors.append(f"entry {index}: expected 'name: program'")
             continue
-        if not CUSTOM_NAME_RE.match(name):
+        if not CUSTOM_NAME_RE.fullmatch(name):
             errors.append(f"entry {index}: invalid name {name!r}")
             continue
         if name in reserved or name in seen:

@@ -20,14 +20,13 @@ from binaryninja import BackgroundTaskThread, BinaryViewType, MessageBoxButtonSe
 from . import bn_adapter as adapter
 from .core.algorithms import BUILTIN_ALGORITHMS, MASK32, Algorithm, algorithm_names
 from .core.annotate import identify_report, resolution_report, table_report
-from .core.bundled import load_bundled_exports
 from .core.config import parse_custom_algorithms, parse_pairs, parse_xor_key, select_algorithms
 from .core.corpus import CorpusBuilder, CorpusLookup, ModuleExports, decode_exports, encode_exports, merge_exports
 from .core.errors import ParseError
-from .core.fileio import MAX_DIRECTORY_FILES, atomic_write, list_pe_files, read_capped
 from .core.pe_exports import parse_pe_exports
 from .core.resolver import DEFAULT_MIN_VALUE, Resolver
 from .core.solver import identify
+from .fileio import MAX_DIRECTORY_FILES, atomic_write, list_pe_files, read_capped
 
 __all__ = [
     "register",
@@ -47,6 +46,7 @@ __all__ = [
     "cmd_clear",
     "COMMANDS",
     "SETTINGS",
+    "EMPTY_CORPUS_MESSAGE",
 ]
 
 _REGISTERED = False
@@ -98,14 +98,10 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "Number of consecutive known hashes (with distinct values) that make up a hash table.",
         minValue=2, maxValue=1000,
     )),
-    ("hashforge.useBundledCorpus", _setting(
-        "Use bundled corpus", "boolean", True,
-        "Include the export names shipped with HashForge (67 Windows DLLs).",
-    )),
     ("hashforge.extraDatabases", _setting(
         "Extra hash databases", "array", [],
         "Paths of hash database files (.json.gz, as written by 'Export hash database') that are "
-        "loaded in addition to the export-name corpus. Built-in algorithms that 'Algorithms' leaves "
+        "loaded in addition to the user corpus. Built-in algorithms that 'Algorithms' leaves "
         "out are ignored in these files too.",
         sorted=False,
     )),
@@ -138,7 +134,6 @@ class Config:
     xor_key: int = 0
     min_value: int = DEFAULT_MIN_VALUE
     min_table_run: int = 3
-    use_bundled: bool = True
     extra_databases: Tuple[str, ...] = ()
     add_comments: bool = True
     inline: bool = True
@@ -153,7 +148,6 @@ class Config:
         return (
             self.builtin,
             tuple((algorithm.name, algorithm.description) for algorithm in self.custom),
-            self.use_bundled,
             self.extra_databases,
         )
 
@@ -197,7 +191,6 @@ def read_config() -> Config:
         xor_key=xor_key,
         min_value=_clamp(int(get("hashforge.minValue", "get_integer", DEFAULT_MIN_VALUE)), 0, MASK32),
         min_table_run=_clamp(int(get("hashforge.minTableRun", "get_integer", 3)), 2, 1000),
-        use_bundled=bool(get("hashforge.useBundledCorpus", "get_bool", True)),
         extra_databases=extra,
         add_comments=bool(get("hashforge.addComments", "get_bool", True)),
         inline=bool(get("hashforge.inlineRendering", "get_bool", True)),
@@ -243,17 +236,24 @@ def save_user_corpus(path: str, modules: Sequence[ModuleExports]) -> None:
 
 
 class CorpusManager:
-    """Builds the hash lookup for a configuration and caches it until inputs change."""
+    """Builds the hash lookup for a configuration and caches it until inputs change.
+
+    The lock guards only the cache: files are read and names hashed outside it,
+    so a slow or blocked read never holds up other commands.  Two concurrent
+    misses may both build; the result is the same.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._key: Optional[tuple] = None
         self._lookup: Optional[CorpusLookup] = None
+        self._generation = 0
 
     def invalidate(self) -> None:
         with self._lock:
             self._key = None
             self._lookup = None
+            self._generation += 1
 
     def lookup(self, config: Config, on_progress: Optional[Callable[[int, int], None]] = None) -> Tuple[CorpusLookup, List[str]]:
         user_path = user_corpus_path()
@@ -265,36 +265,41 @@ class CorpusManager:
         with self._lock:
             if self._lookup is not None and key == self._key:
                 return self._lookup, []
-            warnings: List[str] = []
-            groups: List[List[ModuleExports]] = []
-            if config.use_bundled:
-                try:
-                    groups.append(load_bundled_exports())
-                except (ParseError, OSError) as exc:
-                    warnings.append(f"bundled corpus unavailable: {exc}")
+            generation = self._generation
+        lookup, warnings = self._build(config, user_path, on_progress)
+        with self._lock:
+            if generation == self._generation:  # not invalidated while building
+                self._key = key
+                self._lookup = lookup
+        return lookup, warnings
+
+    @staticmethod
+    def _build(
+        config: Config, user_path: Optional[str], on_progress: Optional[Callable[[int, int], None]]
+    ) -> Tuple[CorpusLookup, List[str]]:
+        warnings: List[str] = []
+        modules: List[ModuleExports] = []
+        try:
+            modules = load_user_corpus(user_path)
+        except (ParseError, OSError) as exc:
+            warnings.append(f"user corpus ignored: {exc}")
+        builder = CorpusBuilder(merge_exports(modules), config.algorithms)
+        lookup = builder.build_lookup(on_progress)
+        warnings.extend(
+            f"{name}: {count} name(s) could not be hashed" for name, count in builder.hash_errors.items()
+        )
+        extras: List[CorpusLookup] = []
+        for path in config.extra_databases:
             try:
-                groups.append(load_user_corpus(user_path))
+                extras.append(CorpusLookup.from_bytes(read_capped(path, MAX_DATABASE_BYTES)))
             except (ParseError, OSError) as exc:
-                warnings.append(f"user corpus ignored: {exc}")
-            builder = CorpusBuilder(merge_exports(*groups), config.algorithms)
-            lookup = builder.build_lookup(on_progress)
-            warnings.extend(
-                f"{name}: {count} name(s) could not be hashed" for name, count in builder.hash_errors.items()
-            )
-            extras: List[CorpusLookup] = []
-            for path in config.extra_databases:
-                try:
-                    extras.append(CorpusLookup.from_bytes(read_capped(path, MAX_DATABASE_BYTES)))
-                except (ParseError, OSError) as exc:
-                    warnings.append(f"hash database {path} ignored: {exc}")
-            if extras:
-                # A database exported elsewhere may hold built-in algorithms that
-                # hashforge.algorithms disables here; those stay disabled.
-                disabled = set(BUILTIN_ALGORITHMS) - set(config.builtin)
-                lookup = CorpusLookup.merge([lookup, *extras], exclude=disabled)
-            self._key = key
-            self._lookup = lookup
-            return lookup, warnings
+                warnings.append(f"hash database {path} ignored: {exc}")
+        if extras:
+            # A database exported elsewhere may hold built-in algorithms that
+            # hashforge.algorithms disables here; those stay disabled.
+            disabled = set(BUILTIN_ALGORITHMS) - set(config.builtin)
+            lookup = CorpusLookup.merge([lookup, *extras], exclude=disabled)
+        return lookup, warnings
 
 
 CORPUS = CorpusManager()
@@ -362,12 +367,33 @@ def _error(message: str) -> None:
         binaryninja.show_message_box(TITLE, message, MessageBoxButtonSet.OKButtonSet, MessageBoxIcon.ErrorIcon)
 
 
-def _resolver(task: HashForgeTask, config: Config) -> Resolver:
+def _stored_state_error(exc: Exception) -> None:
+    _error(
+        f"The HashForge state stored in this database cannot be read ({exc}); nothing was changed. "
+        "Run 'Clear HashForge annotations' to reset it, or update HashForge if a newer version wrote it."
+    )
+
+
+#: Reported when there is nothing to resolve against.  HashForge ships no export names:
+#: the user builds the corpus from DLLs of their own system.
+EMPTY_CORPUS_MESSAGE = (
+    "HashForge has no hashed export names to resolve against. HashForge does not ship export names; "
+    "add them from DLLs of your own system with 'Corpus > Import exports from DLL folder...' or "
+    "'Corpus > Add exports of this binary', or list a hash database in the 'hashforge.extraDatabases' "
+    "setting."
+)
+
+
+def _resolver(task: HashForgeTask, config: Config) -> Optional[Resolver]:
+    """The resolver for ``config``, or None (after reporting it) when the hash lookup is empty."""
     lookup, warnings = CORPUS.lookup(
         config, lambda done, total: task.check(f"hashing export names ({done}/{total} algorithms)")
     )
     for warning in (*config.warnings, *warnings):
         adapter.log("warn", warning)
+    if not len(lookup):
+        _error(EMPTY_CORPUS_MESSAGE)
+        return None
     return Resolver(lookup, xor_key=config.xor_key, min_value=config.min_value)
 
 
@@ -402,23 +428,30 @@ def _valid_function(bv: Any, func: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 def _resolve(bv: Any, functions_of: Callable[[], Sequence[Any]], title: str) -> HashForgeTask:
-    def work(task: HashForgeTask) -> adapter.ResolveResult:
+    def work(task: HashForgeTask) -> Optional[adapter.ResolveResult]:
         config = read_config()
         resolver = _resolver(task, config)
+        if resolver is None:
+            return None
         functions = list(functions_of())
-        result = adapter.resolve_functions(
-            bv,
-            functions,
-            resolver,
-            adapter.ResolveOptions(add_comments=config.add_comments, use_il=config.scan_il, inline=config.inline),
-            progress=lambda done, total: task.report(f"resolving constants ({done}/{total} functions)"),
-            should_cancel=lambda: task.cancelled,
-        )
+        try:
+            result = adapter.resolve_functions(
+                bv,
+                functions,
+                resolver,
+                adapter.ResolveOptions(add_comments=config.add_comments, use_il=config.scan_il, inline=config.inline),
+                progress=lambda done, total: task.report(f"resolving constants ({done}/{total} functions)"),
+                should_cancel=lambda: task.cancelled,
+            )
+        except adapter.StoredStateError as exc:
+            _stored_state_error(exc)
+            return None
+        skipped = f", {result.skipped} function(s) skipped" if result.skipped else ""
         suffix = " (cancelled; partial results applied)" if result.cancelled else ""
         adapter.log(
             "info",
             f"resolved {len(result.resolved)} constant(s) in {result.functions} function(s), "
-            f"{result.comments} comment(s) written{suffix}",
+            f"{result.comments} comment(s) written{skipped}{suffix}",
         )
         _show(bv, "HashForge: resolved constants", resolution_report("HashForge resolved constants", result.resolved))
         return result
@@ -439,19 +472,26 @@ def cmd_resolve_function(bv: Any, func: Any) -> HashForgeTask:
 def cmd_scan_tables(bv: Any) -> HashForgeTask:
     """Scan readable segments for tables of known hashes."""
 
-    def work(task: HashForgeTask) -> adapter.ScanResult:
+    def work(task: HashForgeTask) -> Optional[adapter.ScanResult]:
         config = read_config()
         resolver = _resolver(task, config)
+        if resolver is None:
+            return None
         task.report("scanning for hash tables")
-        result = adapter.scan_view(
-            bv,
-            resolver,
-            min_run=config.min_table_run,
-            word_sizes=TABLE_WORD_SIZES,
-            add_comments=config.add_comments,
-            inline=config.inline,
-            should_cancel=lambda: task.cancelled,
-        )
+        try:
+            result = adapter.scan_view(
+                bv,
+                resolver,
+                min_run=config.min_table_run,
+                word_sizes=TABLE_WORD_SIZES,
+                add_comments=config.add_comments,
+                inline=config.inline,
+                should_cancel=lambda: task.cancelled,
+                progress=lambda done, total: task.report(f"scanning for hash tables ({done * 100 // max(total, 1)}%)"),
+            )
+        except adapter.StoredStateError as exc:
+            _stored_state_error(exc)
+            return None
         entries = sum(hit.count for _, hit in result.tables)
         suffix = " (cancelled)" if result.cancelled else ""
         adapter.log("info", f"found {len(result.tables)} hash table(s) with {entries} entries{suffix}")
@@ -469,7 +509,7 @@ def _decode_input(raw: Any) -> Optional[str]:
     return str(raw)
 
 
-def cmd_identify(bv: Any) -> Optional[list]:
+def cmd_identify(bv: Any) -> Optional[HashForgeTask]:
     """Ask for known ``name=hash`` samples and report which algorithm explains them."""
     text = _decode_input(
         binaryninja.get_text_line_input(
@@ -483,26 +523,35 @@ def cmd_identify(bv: Any) -> Optional[list]:
     except ParseError as exc:
         _error(f"Cannot parse samples: {exc}")
         return None
-    config = read_config()
-    results = identify(pairs, config.algorithms)
-    if results:
-        adapter.log("info", "samples are explained by: " + "; ".join(result.describe() for result in results))
-    else:
-        adapter.log("info", "no algorithm explains the samples")
-    _show(bv, "HashForge: algorithm identification", identify_report(pairs, results))
-    return results
+
+    def work(task: HashForgeTask) -> list:
+        config = read_config()
+        results = identify(pairs, config.algorithms)
+        if results:
+            adapter.log("info", "samples are explained by: " + "; ".join(result.describe() for result in results))
+        else:
+            adapter.log("info", "no algorithm explains the samples")
+        _show(bv, "HashForge: algorithm identification", identify_report(pairs, results))
+        return results
+
+    return _start("identify hash algorithm", work)
+
+
+#: Serialises read-merge-write of the user corpus between concurrent corpus commands.
+_USER_CORPUS_LOCK = threading.Lock()
 
 
 def _merge_into_user_corpus(modules: Sequence[ModuleExports]) -> Tuple[str, int]:
-    path = user_corpus_path()
-    if path is None:
-        raise ParseError("Binary Ninja reported no user directory; cannot store the corpus")
-    existing = load_user_corpus(path)
-    before = sum(len(names) for _, names in existing)
-    merged = merge_exports(existing, modules)
-    save_user_corpus(path, merged)
-    CORPUS.invalidate()
-    return path, sum(len(names) for _, names in merged) - before
+    with _USER_CORPUS_LOCK:
+        path = user_corpus_path()
+        if path is None:
+            raise ParseError("Binary Ninja reported no user directory; cannot store the corpus")
+        existing = load_user_corpus(path)
+        before = sum(len(names) for _, names in existing)
+        merged = merge_exports(existing, modules)
+        save_user_corpus(path, merged)
+        CORPUS.invalidate()
+        return path, sum(len(names) for _, names in merged) - before
 
 
 def cmd_add_exports(bv: Any) -> HashForgeTask:
@@ -547,7 +596,7 @@ def cmd_import_folder(bv: Any) -> Optional[HashForgeTask]:
             task.check(f"reading export tables ({index + 1}/{len(files)})")
             name = os.path.basename(path)
             try:
-                exports = parse_pe_exports(read_capped(path, MAX_DLL_BYTES))
+                exports = parse_pe_exports(read_capped(path, MAX_DLL_BYTES), check=task.check)
             except (ParseError, OSError) as exc:
                 failures.append(f"{name}: {exc}")
                 continue
@@ -588,19 +637,35 @@ def cmd_export_database(bv: Any) -> Optional[HashForgeTask]:
         )
         for warning in (*config.warnings, *warnings):
             adapter.log("warn", warning)
+        if not len(lookup):
+            _error(EMPTY_CORPUS_MESSAGE)
+            return 0
         task.check("writing hash database")
-        atomic_write(path, lookup.to_bytes())
+        try:
+            atomic_write(path, lookup.to_bytes())
+        except (ParseError, OSError) as exc:
+            _error(f"Could not write the hash database: {exc}")
+            return 0
         adapter.log("info", f"wrote {len(lookup)} hash entries for {len(lookup.algorithms)} algorithm(s) to {path}")
         return len(lookup)
 
     return _start("export hash database", work)
 
 
-def cmd_clear(bv: Any) -> int:
+def cmd_clear(bv: Any) -> HashForgeTask:
     """Remove HashForge comments and stored state from the view."""
-    changed = adapter.clear_annotations(bv)
-    adapter.log("info", f"removed HashForge lines from {changed} comment(s)")
-    return changed
+
+    def work(task: HashForgeTask) -> int:
+        changed = adapter.clear_annotations(
+            bv,
+            should_cancel=lambda: task.cancelled,
+            progress=lambda done, total: task.report(f"clearing annotations ({done}/{total})"),
+        )
+        suffix = " (cancelled; run the command again to finish)" if task.cancelled else ""
+        adapter.log("info", f"removed HashForge lines from {changed} comment(s){suffix}")
+        return changed
+
+    return _start("clear annotations", work)
 
 
 COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], ...] = (

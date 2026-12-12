@@ -185,6 +185,10 @@ class InlineRegistry:
     def has_entries(self) -> bool:
         return bool(self._known)
 
+    def has_view(self, key: Hashable) -> bool:
+        """True when labels are published for the view ``key``."""
+        return key in self._views
+
     def known(self, value: int) -> bool:
         """Hot-path check: is ``value`` resolved in any view?"""
         return value in self._known

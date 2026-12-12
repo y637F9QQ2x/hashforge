@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import json
 import struct
+import threading
 
 import binaryninja as bn
 import pytest
 
 from hashforge import bn_adapter as adapter
 from hashforge.core import algorithms as A
+from hashforge.core import scanner
+from hashforge.core import state as S
 from hashforge.core.annotate import MARKER, comment_line
 from hashforge.core.corpus import CorpusBuilder
 from hashforge.core.resolver import Match, Resolver
@@ -288,13 +292,20 @@ def test_renderer_never_recurses_into_itself():
     assert renderer.render_constant(instr, bn.IntegerType(4), LLA, bn.HighLevelILTokenEmitter(), None, 0)
 
 
+def _hlil_of_session(session_id):
+    view = make_view(session_id=session_id)
+    return bn.HighLevelILFunction(view.add_function(0x401000, "f"))
+
+
 def test_renderer_disabled_or_empty():
     renderer = adapter.HashConstantRenderer()
+    resolved_view = _hlil_of_session(1)
     assert not renderer.is_valid_for_type(None, bn.IntegerType(4))  # nothing resolved yet
+    assert not renderer.is_valid_for_type(resolved_view, bn.IntegerType(4))
     adapter.INLINE.set_view(("session", 1), {LLA: "kernel32!LoadLibraryA"})
-    assert renderer.is_valid_for_type(None, bn.IntegerType(4))
+    assert renderer.is_valid_for_type(resolved_view, bn.IntegerType(4))
     adapter.INLINE.enabled = False
-    assert not renderer.is_valid_for_type(None, bn.IntegerType(4))
+    assert not renderer.is_valid_for_type(resolved_view, bn.IntegerType(4))
 
     class Exploding(bn.IntegerType):
         @property
@@ -302,7 +313,18 @@ def test_renderer_disabled_or_empty():
             raise RuntimeError("ffi failure")
 
     adapter.INLINE.enabled = True
-    assert not renderer.is_valid_for_type(None, Exploding())
+    assert not renderer.is_valid_for_type(resolved_view, Exploding())
+    assert not renderer.is_valid_for_type(None, bn.IntegerType(4))  # no function: never raises
+
+
+def test_renderer_ignores_views_without_labels():
+    renderer = adapter.HashConstantRenderer()
+    adapter.INLINE.set_view(("session", 1), {LLA: "kernel32!LoadLibraryA"})
+    assert renderer.is_valid_for_type(_hlil_of_session(1), bn.IntegerType(4))
+    assert not renderer.is_valid_for_type(_hlil_of_session(2), bn.IntegerType(4))
+    assert not renderer.is_valid_for_type(_hlil_of_session(2), bn.IntegerType(8))
+    adapter.INLINE.clear_view(("session", 1))
+    assert not renderer.is_valid_for_type(_hlil_of_session(1), bn.IntegerType(4))
 
 
 def test_register_renderer_once():
@@ -406,3 +428,199 @@ def test_log_levels():
     for level in ("debug", "info", "warn", "error", "other"):
         adapter.log(level, f"message {level}")
     assert [entry[0] for entry in bn.LOG] == ["debug", "info", "warn", "error", "info"]
+
+
+# --------------------------------------------------------------------------- robustness and limits
+
+def _warnings():
+    return [text for level, text, _ in bn.LOG if level == "warn"]
+
+
+def test_a_failing_function_is_skipped_not_fatal():
+    class Unreadable(bn.Function):
+        @property
+        def instructions(self):
+            raise RecursionError("maximum recursion depth exceeded")
+
+    bv = make_view(session_id=31)
+    first = bv.add_function(0x401000, "first", [(push(LLA), 0x401000)])
+    broken = Unreadable(bv, 0x402000, "deeply_nested")
+    last = bv.add_function(0x403000, "last", [(push(GPA), 0x403000)])
+    progress = []
+    result = adapter.resolve_functions(bv, [first, broken, last], resolver(), progress=lambda d, t: progress.append((d, t)))
+    assert result.skipped == 1 and result.functions == 2 and result.comments == 2
+    assert first.get_comment_at(0x401000).startswith(MARKER) and last.get_comment_at(0x403000).startswith(MARKER)
+    assert progress[-1] == (3, 3)
+    assert any(level == "debug" and "skipped function at 0x402000" in text for level, text, _ in bn.LOG)
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        json.dumps({"format": "hashforge-state", "version": 2, "values": [], "comments": [[1, None]]}),
+        "{not json",
+        123,
+    ],
+)
+def test_unreadable_stored_state_is_never_overwritten(stored):
+    bv, func, other = _resolvable_view()
+    bv.store_metadata(adapter.STATE_KEY, stored)
+    with pytest.raises(adapter.StoredStateError):
+        adapter.resolve_functions(bv, [func, other], resolver())
+    assert bv.metadata[adapter.STATE_KEY] == stored
+    assert func.comments == {0x401000: "analyst: decrypts config"} and bv.transactions == 0
+    table_bv, _ = _table_view()
+    table_bv.store_metadata(adapter.STATE_KEY, stored)
+    with pytest.raises(adapter.StoredStateError):
+        adapter.scan_view(table_bv, resolver())
+    assert table_bv.metadata[adapter.STATE_KEY] == stored
+    assert table_bv.comments == {0x500044: "keep this"} and table_bv.transactions == 0
+    assert adapter.INLINE.views() == []
+    # the tolerant load used by Clear and by reopening a database still treats it as empty
+    assert adapter.load_state(bv) == ResolvedState()
+
+
+def test_full_state_writes_only_comments_it_can_record(monkeypatch):
+    monkeypatch.setattr(S, "MAX_STATE_COMMENTS", 1)
+    bv = make_view(session_id=32)
+    func = bv.add_function(0x401000, "f", [(push(LLA), 0x401000), (push(GPA), 0x401005)])
+    result = adapter.resolve_functions(bv, [func], resolver())
+    assert result.comments == 1 and len(result.resolved) == 2
+    assert set(func.comments) == {0x401000}
+    assert "HashForge state is full; 1 further comment(s) were not written" in _warnings()
+    assert adapter.load_state(bv).comments == {(0x401000, 0x401000)}
+    assert adapter.clear_annotations(bv) == 1
+    assert func.comments == {}
+
+
+def test_full_state_in_a_table_scan(monkeypatch):
+    monkeypatch.setattr(S, "MAX_STATE_COMMENTS", 2)
+    bv, _ = _table_view()
+    result = adapter.scan_view(bv, resolver(), word_sizes=(4,))
+    assert result.comments == 2
+    assert "HashForge state is full; 2 further comment(s) were not written" in _warnings()
+    assert adapter.clear_annotations(bv) == 2
+    assert bv.comments == {0x500044: "keep this"}
+
+
+def test_scan_stops_at_the_entry_budget(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_SCAN_ENTRIES", 10)
+    data = struct.pack("<40I", *(A.ror13(("LoadLibraryA", "GetProcAddress", "VirtualAlloc")[i % 3]) for i in range(40)))
+    bv = bn.BinaryView(data, start=0x500000, session_id=33)
+    result = adapter.scan_view(bv, resolver())
+    assert sum(hit.count for _, hit in result.tables) == 10
+    assert result.comments == 10 and len(bv.comments) == 10
+    assert "stopped after 10 hash-table entries; later tables were not scanned" in _warnings()
+
+
+def test_scan_cancelled_inside_a_segment_keeps_what_it_found(monkeypatch):
+    monkeypatch.setattr(scanner, "POLL_WORDS", 4)
+    names = ("LoadLibraryA", "GetProcAddress", "VirtualAlloc")
+    data = b"".join(struct.pack("<4I", *(A.ror13(name) for name in names), 0) for _ in range(10))
+    bv = bn.BinaryView(data, start=0x500000, session_id=34)
+    calls = []
+
+    def cancel():
+        calls.append(None)
+        return len(calls) >= 3  # before the scan, first poll, second poll
+
+    result = adapter.scan_view(bv, resolver(), should_cancel=cancel)
+    assert result.cancelled is True
+    assert [(start + hit.offset, hit.count) for start, hit in result.tables] == [(0x500000, 3), (0x500010, 3)]
+    assert result.comments == 6 and sorted(bv.comments) == [0x500000, 0x500004, 0x500008, 0x500010, 0x500014, 0x500018]
+    assert len(adapter.load_state(bv).comments) == 6
+
+
+def test_scan_progress_counts_bytes_over_segments_and_word_sizes(monkeypatch):
+    monkeypatch.setattr(scanner, "POLL_WORDS", 16)
+    bv, _ = _table_view()
+    seen = []
+    adapter.scan_view(bv, resolver(), progress=lambda done, total: seen.append((done, total)))
+    assert seen and all(total == 0x200 * 2 for _, total in seen)
+    done = [value for value, _ in seen]
+    assert done == sorted(done) and done[-1] == 0x200 * 2
+
+
+def test_total_scan_bytes_are_capped(monkeypatch):
+    data = bytearray(0x400)
+    segments = [bn.Segment(0x500000, 0x200), bn.Segment(0x500200, 0x200)]
+    bv = bn.BinaryView(bytes(data), start=0x500000, segments=segments)
+    monkeypatch.setattr(adapter, "MAX_TOTAL_SCAN_BYTES", 0x300)
+    regions = list(adapter.iter_readable_regions(bv))
+    assert [(start, len(chunk)) for start, chunk in regions] == [(0x500000, 0x200)]
+    assert any("the segment at 0x500200 and later ones were not scanned" in text for text in _warnings())
+    monkeypatch.setattr(adapter, "MAX_TOTAL_SCAN_BYTES", 0x400)
+    assert len(list(adapter.iter_readable_regions(bv))) == 2
+
+
+def test_clear_leaves_comments_without_a_hashforge_line_alone():
+    bv = make_view(session_id=35)
+    func = bv.add_function(0x401000, "f")
+    func.set_comment_at(0x401000, "a\r\nb\n")
+    state = ResolvedState()
+    state.record_comment(0x401000, 0x401000)
+    adapter.save_state(bv, state)
+    writes = []
+    original = func.set_comment_at
+    func.set_comment_at = lambda address, text: (writes.append(address), original(address, text))
+    assert adapter.clear_annotations(bv) == 0
+    assert writes == [] and func.get_comment_at(0x401000) == "a\r\nb\n"
+    assert adapter.STATE_KEY not in bv.metadata
+
+
+def test_clear_annotations_can_be_cancelled_and_resumed():
+    bv, func, other = _resolvable_view()
+    adapter.resolve_functions(bv, [func, other], resolver())
+    calls = []
+
+    def cancel_after_one():
+        calls.append(None)
+        return len(calls) > 1
+
+    progress = []
+    assert adapter.clear_annotations(bv, should_cancel=cancel_after_one, progress=lambda d, t: progress.append((d, t))) == 1
+    assert progress == [(0, 3)]
+    assert func.get_comment_at(0x401005).startswith(MARKER)  # not reached before the cancel
+    assert adapter.STATE_KEY in bv.metadata and adapter.INLINE.lookup(("session", 3), LLA)
+    assert adapter.clear_annotations(bv) == 2
+    assert func.get_comment_at(0x401000) == "analyst: decrypts config" and adapter.STATE_KEY not in bv.metadata
+
+
+def test_concurrent_tasks_keep_each_others_state_records():
+    names = ("LoadLibraryA", "GetProcAddress", "VirtualAlloc")
+    data = bytearray(0x100)
+    struct.pack_into("<3I", data, 0x80, *(A.ror13(name) for name in names))
+    bv = bn.BinaryView(bytes(data), start=0x500000, session_id=36)
+    func = bv.add_function(0x500000, "f", [(push(LLA), 0x500000)])
+    entered = threading.Event()
+    release = threading.Event()
+    original = func.set_comment_at
+
+    def blocking_set_comment_at(address, text):
+        entered.set()
+        assert release.wait(30)
+        original(address, text)
+
+    func.set_comment_at = blocking_set_comment_at
+    errors = []
+
+    def run(action):
+        try:
+            action()
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    first = threading.Thread(target=run, args=(lambda: adapter.resolve_functions(bv, [func], resolver()),))
+    second = threading.Thread(target=run, args=(lambda: adapter.scan_view(bv, resolver(), word_sizes=(4,)),))
+    first.start()
+    assert entered.wait(30)
+    second.start()
+    second.join(timeout=0.5)
+    assert second.is_alive()  # waits for the first task's annotate phase
+    release.set()
+    first.join(30)
+    second.join(30)
+    assert not first.is_alive() and not second.is_alive() and errors == []
+    comments = adapter.load_state(bv).comments
+    assert (0x500000, 0x500000) in comments
+    assert {(0x500080, None), (0x500084, None), (0x500088, None)} <= comments

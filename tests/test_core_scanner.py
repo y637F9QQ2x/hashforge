@@ -8,12 +8,23 @@ import sys
 import pytest
 
 from hashforge.core import algorithms as A
+from hashforge.core import scanner as SC
 from hashforge.core.corpus import CorpusBuilder
-from hashforge.core.scanner import TableEntry, TableHit, scan_tables, scan_tables_with
+from hashforge.core.scanner import MAX_TABLE_ENTRIES, TableEntry, TableHit, scan_tables, scan_tables_with
 
 NAMES = ["LoadLibraryA", "GetProcAddress", "VirtualAlloc", "VirtualFree", "ExitProcess", "Sleep", "WinExec"]
 LOOKUP = CorpusBuilder([("kernel32.dll", NAMES)], ["ror13", "crc32"]).build_lookup()
 HASHES = [A.ror13(name) for name in NAMES]
+
+
+def _resolve_ror13(value):
+    label = LOOKUP.lookup("ror13", value)
+    return None if label is None else ("ror13", label)
+
+
+def _repeating(count):
+    """``count`` dwords cycling through three known hashes (one endless table)."""
+    return struct.pack(f"<{count}I", *(HASHES[index % 3] for index in range(count)))
 
 
 def _filler(rng: random.Random, size: int) -> bytes:
@@ -108,6 +119,8 @@ def test_accepts_buffer_types():
         {"word_size": 4, "step": 3},
         {"word_size": 4, "step": 0},
         {"word_size": 4, "max_hits": 0},
+        {"word_size": 4, "max_entries": 0},
+        {"word_size": 4, "max_entries": True},
     ],
 )
 def test_invalid_parameters(kwargs):
@@ -127,6 +140,93 @@ def test_custom_resolver_and_multi_algorithm_hits():
     hit = scan_tables_with(data, 4, resolve)[0]
     assert hit.algorithms == ("ror13", "crc32")
     assert isinstance(hit, TableHit)
+
+
+def _assert_contiguous(hits, start=0):
+    assert hits and hits[0].offset == start
+    for previous, following in zip(hits, hits[1:]):
+        assert following.offset == previous.end
+
+
+def test_long_runs_are_split_into_contiguous_tables():
+    data = struct.pack("<15000I", *([HASHES[0], HASHES[1], HASHES[2]] * 5000))
+    hits = scan_tables_with(data, 4, _resolve_ror13)
+    assert all(hit.count <= MAX_TABLE_ENTRIES for hit in hits)
+    assert [hit.count for hit in hits] == [4096, 4096, 4096, 2712]
+    _assert_contiguous(hits)
+    assert sum(hit.count for hit in hits) == 15000
+    entries = [entry for hit in hits for entry in hit.entries]
+    assert [entry.offset for entry in entries] == list(range(0, 15000 * 4, 4))
+    assert all(hit.count == len(hit.entries) for hit in hits)
+
+
+def test_total_entries_are_capped():
+    data = struct.pack("<15000I", *([HASHES[0], HASHES[1], HASHES[2]] * 5000))
+    capped = scan_tables_with(data, 4, _resolve_ror13, max_entries=10_000)
+    assert sum(hit.count for hit in capped) <= 10_000
+    assert [hit.count for hit in capped] == [4096, 4096, 1808]
+    _assert_contiguous(capped)
+    # a budget smaller than one table cuts that table at the budget
+    assert [hit.count for hit in scan_tables(data, 4, LOOKUP, "ror13", max_entries=5)] == [5]
+    # many short tables stop at the budget as well
+    word = lambda value: struct.pack("<I", value)  # noqa: E731
+    many = (b"".join(map(word, HASHES[:3])) + word(0)) * 50
+    assert sum(hit.count for hit in scan_tables(many, 4, LOOKUP, "ror13", max_entries=7)) <= 7
+
+
+def test_a_table_one_entry_longer_than_the_cap_loses_nothing():
+    data = _repeating(MAX_TABLE_ENTRIES + 1)
+    hits = scan_tables_with(data, 4, _resolve_ror13)
+    assert [hit.count for hit in hits] == [MAX_TABLE_ENTRIES, 1]
+    _assert_contiguous(hits)
+    assert hits[1].entries[0].offset == MAX_TABLE_ENTRIES * 4
+    assert hits[-1].end == len(data)
+
+
+def test_table_cap_can_be_lowered(monkeypatch):
+    monkeypatch.setattr(SC, "MAX_TABLE_ENTRIES", 4)
+    hits = scan_tables_with(_repeating(10) + b"\x00" * 4 + _repeating(5), 4, _resolve_ror13)
+    assert [(hit.offset, hit.count) for hit in hits] == [(0, 4), (16, 4), (32, 2), (44, 4), (60, 1)]
+
+
+def test_should_stop_returns_the_tables_found_so_far(monkeypatch):
+    monkeypatch.setattr(SC, "POLL_WORDS", 4)
+    word = lambda value: struct.pack("<I", value)  # noqa: E731
+    data = (b"".join(map(word, HASHES[:3])) + word(0)) * 10  # ten tables of three entries
+    seen = []
+    hits = scan_tables_with(data, 4, _resolve_ror13, progress=seen.append, should_stop=lambda: True)
+    assert [(hit.offset, hit.count) for hit in hits] == [(0, 3)]
+    assert seen == [16]
+
+    calls = []
+
+    def stop_on_second_poll():
+        calls.append(None)
+        return len(calls) >= 2
+
+    hits = scan_tables_with(data, 4, _resolve_ror13, should_stop=stop_on_second_poll)
+    assert [(hit.offset, hit.count) for hit in hits] == [(0, 3), (16, 3)]
+
+    seen = []
+    hits = scan_tables_with(data, 4, _resolve_ror13, progress=seen.append, should_stop=lambda: False)
+    assert len(hits) == 10
+    assert seen == list(range(16, len(data) + 1, 16))
+    assert seen == sorted(seen) and seen[-1] <= len(data)
+
+
+def test_should_stop_keeps_the_run_in_progress(monkeypatch):
+    monkeypatch.setattr(SC, "POLL_WORDS", 4)
+    data = b"".join(struct.pack("<I", value) for value in HASHES[:7] + HASHES[:1])
+    hits = scan_tables_with(data, 4, _resolve_ror13, should_stop=lambda: True)
+    assert [(hit.offset, hit.count) for hit in hits] == [(0, 4)]
+
+
+def test_progress_with_a_smaller_step_stays_within_the_buffer(monkeypatch):
+    monkeypatch.setattr(SC, "POLL_WORDS", 3)
+    data = _repeating(30)
+    seen = []
+    scan_tables_with(data, 4, _resolve_ror13, step=1, progress=seen.append)
+    assert seen and seen == sorted(seen) and seen[-1] <= len(data)
 
 
 def test_fuzz_scanner_never_raises():

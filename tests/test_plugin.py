@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import struct
+import threading
 
 import binaryninja as bn
 import pytest
@@ -9,6 +11,7 @@ import pytest
 from _pe_builder import build_pe
 from hashforge import bn_adapter as adapter
 from hashforge.core import algorithms as A
+from hashforge.core import corpus as C
 from hashforge.core.annotate import MARKER
 from hashforge.core.corpus import CorpusBuilder, CorpusLookup, decode_exports, encode_exports
 from hashforge.core.state import ResolvedState
@@ -35,8 +38,7 @@ def _write_user_corpus(plugin, modules):
 
 @pytest.fixture
 def env(plugin_env):
-    """Plugin with a tiny user corpus, no bundled corpus and two algorithms (fast)."""
-    _set("hashforge.useBundledCorpus", False)
+    """Plugin with a tiny user corpus and two algorithms (fast)."""
     _set("hashforge.algorithms", ["ror13", "ror13_additive"])
     _write_user_corpus(plugin_env, SMALL_CORPUS)
     return plugin_env
@@ -156,13 +158,16 @@ def test_extra_databases_do_not_bring_back_disabled_algorithms(env, tmp_path):
     assert lookup.lookup("crc32", crc) == "kernel32.dll!LoadLibraryA"
 
 
-def test_corpus_manager_uses_bundled_corpus(env):
-    _set("hashforge.useBundledCorpus", True)
-    _set("hashforge.algorithms", ["ror13_additive"])
+def test_corpus_holds_only_names_the_user_added(env):
+    # HashForge ships no export names: without a user corpus or hash database the lookup is empty.
+    assert not [key for key, _ in env.SETTINGS if "bundled" in key.lower()]
+    os.remove(env.user_corpus_path())
     lookup, warnings = env.CORPUS.lookup(env.read_config())
-    assert warnings == []
-    assert lookup.lookup("ror13_additive", 0x006B8029) == "ws2_32.dll!WSAStartup"
+    assert warnings == [] and len(lookup) == 0
+    _write_user_corpus(env, [("ntdll.dll", ["RtlExitUserThread"])])
+    lookup = env.CORPUS.lookup(env.read_config())[0]
     assert lookup.lookup("ror13_additive", 0x6F721347) == "ntdll.dll!RtlExitUserThread"
+    assert lookup.lookup("ror13_additive", LLA) is None
 
 
 def test_corpus_manager_reports_names_a_custom_algorithm_rejects(env):
@@ -174,25 +179,36 @@ def test_corpus_manager_reports_names_a_custom_algorithm_rejects(env):
     assert lookup.lookup("tiny", 14 * sum(b"connect")) == "ws2_32.dll!connect"
 
 
-def test_bundled_corpus_unavailable_is_a_warning(env, monkeypatch):
-    def broken():
-        raise OSError("missing data file")
-
-    monkeypatch.setattr(env, "load_bundled_exports", broken)
-    _set("hashforge.useBundledCorpus", True)
-    lookup, warnings = env.CORPUS.lookup(env.read_config())
-    assert warnings == ["bundled corpus unavailable: missing data file"]
-    assert lookup.lookup("ror13_additive", LLA) == "kernel32.dll!LoadLibraryA"
+def test_empty_corpus_is_reported_and_changes_nothing(env, tmp_path):
+    bn.UI_ENABLED = True
+    os.remove(env.user_corpus_path())
+    bv, func = _view()
+    task = env.cmd_resolve_all(bv)
+    assert task.error is None and task.outcome is None
+    assert func.comments == {} and bv.metadata == {} and bv.reports == []
+    assert _messages("error") == [env.EMPTY_CORPUS_MESSAGE]
+    assert bn.MESSAGES[-1][1] == env.EMPTY_CORPUS_MESSAGE
+    assert "Import exports from DLL folder" in env.EMPTY_CORPUS_MESSAGE
+    data = bytearray(0x40)
+    struct.pack_into("<3I", data, 0, *(A.ror13(name) for name in ("LoadLibraryA", "GetProcAddress", "connect")))
+    table_bv = bn.BinaryView(bytes(data), start=0x500000, session_id=18)
+    assert env.cmd_scan_tables(table_bv).outcome is None
+    assert table_bv.comments == {} and table_bv.metadata == {}
+    target = tmp_path / "db.json.gz"
+    bn.queue_response("save_filename", str(target))
+    assert env.cmd_export_database(None).outcome == 0
+    assert not target.exists()
+    assert _messages("error").count(env.EMPTY_CORPUS_MESSAGE) == 3
+    bn.queue_response("text_line", b"LoadLibraryA=0xEC0E4E8E")  # identification needs no corpus
+    assert any(result.algorithm == "ror13" for result in env.cmd_identify(bv).outcome)
 
 
 def test_user_corpus_path_without_user_directory(env):
     bn.USER_DIRECTORY = None
     assert env.user_corpus_path() is None
     assert env.load_user_corpus(None) == []
-    _set("hashforge.useBundledCorpus", True)
-    _set("hashforge.algorithms", ["ror13_additive"])
     lookup, warnings = env.CORPUS.lookup(env.read_config())
-    assert warnings == [] and lookup.lookup("ror13_additive", LLA) == "kernel32.dll!LoadLibraryA"
+    assert warnings == [] and len(lookup) == 0
 
 
 def test_configuration_warnings_are_logged_by_commands(env, tmp_path):
@@ -289,11 +305,13 @@ def test_cmd_identify(env):
     bn.UI_ENABLED = True
     bv, _ = _view()
     bn.queue_response("text_line", b"LoadLibraryA=0xEC0E4E8E")
-    results = env.cmd_identify(bv)
+    task = env.cmd_identify(bv)
+    assert isinstance(task, env.HashForgeTask) and task.error is None and task.can_cancel
+    results = task.outcome
     assert any(result.algorithm == "ror13" and result.method == "plain" for result in results)
     assert bv.reports[-1][0] == "HashForge: algorithm identification"
     bn.queue_response("text_line", "LoadLibraryA=0x1, GetProcAddress=0x2")
-    assert env.cmd_identify(bv) == []
+    assert env.cmd_identify(bv).outcome == []
     assert "no algorithm explains the samples" in _messages("info")
     bn.queue_response("text_line", b"not a sample")
     assert env.cmd_identify(bv) is None
@@ -326,6 +344,76 @@ def test_cmd_add_exports_failures(env):
     bn.USER_DIRECTORY = None
     assert env.cmd_add_exports(bv).outcome == 0
     assert any("no user directory" in m for m in _messages("error"))
+
+
+def test_cmd_add_exports_keeps_the_corpus_when_it_would_exceed_the_reader_caps(env, monkeypatch):
+    before = _read_bytes(env.user_corpus_path())
+    monkeypatch.setattr(C, "MAX_LABELS", sum(len(names) for _, names in SMALL_CORPUS))  # full already
+    bv = bn.BinaryView(b"", filename="lib.dll")
+    bv.add_symbol(bn.CoreSymbol(bn.SymbolType.FunctionSymbol, 0x1000, "Exported"))
+    assert env.cmd_add_exports(bv).outcome == 0
+    assert _read_bytes(env.user_corpus_path()) == before
+    assert any("Could not update the user corpus" in m and "export names" in m for m in _messages("error"))
+    # the corpus that was kept is still usable
+    lookup = env.CORPUS.lookup(env.read_config())[0]
+    assert lookup.lookup("ror13_additive", LLA) == "kernel32.dll!LoadLibraryA"
+
+
+def test_cmd_export_database_reports_a_database_it_cannot_write(env, tmp_path, monkeypatch):
+    target = tmp_path / "db.json.gz"
+    monkeypatch.setattr(C, "MAX_ENTRIES", 3)
+    bn.queue_response("save_filename", str(target))
+    task = env.cmd_export_database(None)
+    assert task.error is None and task.outcome == 0
+    assert not target.exists()
+    assert any("Could not write the hash database: more than 3 entries" in m for m in _messages("error"))
+
+
+def test_concurrent_corpus_updates_keep_every_module(env):
+    errors = []
+
+    def add(module):
+        try:
+            env._merge_into_user_corpus([(module, [f"{module.split('.')[0]}Export{i}" for i in range(50)])])
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=add, args=(f"mod{i}.dll",)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert errors == []
+    modules = dict(decode_exports(_read_bytes(env.user_corpus_path())))
+    assert {f"mod{i}.dll" for i in range(8)} <= set(modules)
+    assert "kernel32.dll" in modules
+
+
+def test_corpus_build_does_not_hold_the_cache_lock(env, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowBuilder(CorpusBuilder):
+        def build_lookup(self, on_progress=None):
+            entered.set()
+            assert release.wait(30)
+            return super().build_lookup(on_progress)
+
+    monkeypatch.setattr(env, "CorpusBuilder", SlowBuilder)
+    config = env.read_config()
+    results = []
+    builder = threading.Thread(target=lambda: results.append(env.CORPUS.lookup(config)))
+    builder.start()
+    try:
+        assert entered.wait(30)
+        invalidator = threading.Thread(target=env.CORPUS.invalidate)
+        invalidator.start()
+        invalidator.join(5)
+        assert not invalidator.is_alive()
+    finally:
+        release.set()
+        builder.join(30)
+    assert results and results[0][0].lookup("ror13_additive", LLA) == "kernel32.dll!LoadLibraryA"
 
 
 def test_cmd_add_exports_refuses_to_overwrite_a_corrupt_corpus(env):
@@ -413,9 +501,74 @@ def test_exported_database_can_replace_the_corpus(env, tmp_path):
 def test_cmd_clear(env):
     bv, func = _view()
     env.cmd_resolve_all(bv)
-    assert env.cmd_clear(bv) == 2
+    task = env.cmd_clear(bv)
+    assert isinstance(task, env.HashForgeTask) and task.can_cancel and task.error is None
+    assert task.outcome == 2
     assert func.comments == {}
     assert "removed HashForge lines from 2 comment(s)" in _messages("info")
+    assert task.progress_history[-1] == "HashForge: clearing annotations (2/2)"
+
+
+def test_cmd_clear_cancelled_keeps_the_state_for_a_rerun(env):
+    bv, func = _view()
+    env.cmd_resolve_all(bv)
+    original = func.get_comment_at
+
+    def cancelling_get_comment_at(address):
+        bn.BackgroundTaskThread.started[-1].cancel()  # the user cancels while the first record is cleared
+        return original(address)
+
+    func.get_comment_at = cancelling_get_comment_at
+    task = env.cmd_clear(bv)
+    assert task.outcome == 1
+    assert adapter.STATE_KEY in bv.metadata
+    assert any("cancelled; run the command again to finish" in m for m in _messages("info"))
+    func.get_comment_at = original
+    assert env.cmd_clear(bv).outcome == 1
+    assert func.comments == {} and adapter.STATE_KEY not in bv.metadata
+
+
+def test_unreadable_stored_state_is_reported_and_kept(env):
+    bn.UI_ENABLED = True
+    bv, func = _view()
+    stored = json.dumps({"format": "hashforge-state", "version": 2})
+    bv.store_metadata(adapter.STATE_KEY, stored)
+    task = env.cmd_resolve_all(bv)
+    assert task.error is None and task.outcome is None
+    assert bv.metadata[adapter.STATE_KEY] == stored and func.comments == {}
+    assert any("cannot be read (unsupported state version); nothing was changed" in m for m in _messages("error"))
+    assert "Clear HashForge annotations" in bn.MESSAGES[-1][1]
+    data = bytearray(0x40)
+    struct.pack_into("<3I", data, 0, *(A.ror13(name) for name in ("LoadLibraryA", "GetProcAddress", "connect")))
+    table_bv = bn.BinaryView(bytes(data), start=0x500000, session_id=16)
+    table_bv.store_metadata(adapter.STATE_KEY, "{not json")
+    assert env.cmd_scan_tables(table_bv).outcome is None
+    assert table_bv.comments == {} and table_bv.metadata[adapter.STATE_KEY] == "{not json"
+    # Clear is the explicit reset
+    assert env.cmd_clear(table_bv).outcome == 0 and adapter.STATE_KEY not in table_bv.metadata
+    assert len(env.cmd_scan_tables(table_bv).outcome.tables) == 1
+
+
+def test_resolve_summary_counts_skipped_functions(env):
+    class Unreadable(bn.Function):
+        @property
+        def instructions(self):
+            raise RecursionError("too deep")
+
+    bv, func = _view()
+    bv._functions.append(Unreadable(bv, 0x402000, "nested"))
+    task = env.cmd_resolve_all(bv)
+    assert task.outcome.skipped == 1 and task.outcome.comments == 2
+    assert any("2 comment(s) written, 1 function(s) skipped" in m for m in _messages("info"))
+
+
+def test_cmd_scan_tables_reports_progress(env):
+    data = bytearray(0x80)
+    struct.pack_into("<3I", data, 0x20, *(A.ror13(name) for name in ("LoadLibraryA", "GetProcAddress", "connect")))
+    bv = bn.BinaryView(bytes(data), start=0x500000, session_id=17)
+    task = env.cmd_scan_tables(bv)
+    assert "HashForge: scanning for hash tables" in task.progress_history
+    assert task.progress_history[-1] == "HashForge: scanning for hash tables (100%)"
 
 
 # --------------------------------------------------------------------------- helpers

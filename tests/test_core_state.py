@@ -83,6 +83,9 @@ def _document(**overrides):
         _document(comments=[[1 << 64, None]]),
         _document(comments=[[True, None]]),
         _document(comments=[[1, "x"]]),
+        # a trailing newline must not slip through the key and algorithm patterns
+        _document(values=[["0726774c\n", [["a", "b"]]]]),
+        _document(values=[["0726774c", [["ror13\n", "b"]]]]),
     ],
 )
 def test_malformed_state_is_rejected(text):
@@ -93,13 +96,94 @@ def test_malformed_state_is_rejected(text):
 def test_size_and_count_caps(monkeypatch):
     with pytest.raises(ParseError):
         ResolvedState.from_json(b"{}")  # type: ignore[arg-type]
+    text = _sample().to_json()  # written before the caps are lowered (the writer enforces them too)
     monkeypatch.setattr(S, "MAX_STATE_CHARS", 10)
     with pytest.raises(ParseError, match="too large"):
-        ResolvedState.from_json(_sample().to_json())
+        ResolvedState.from_json(text)
     monkeypatch.setattr(S, "MAX_STATE_CHARS", 1 << 20)
     monkeypatch.setattr(S, "MAX_STATE_VALUES", 1)
     with pytest.raises(ParseError, match="too many"):
-        ResolvedState.from_json(_sample().to_json())
+        ResolvedState.from_json(text)
+
+
+def test_record_comment_refuses_beyond_the_count_cap(monkeypatch):
+    monkeypatch.setattr(S, "MAX_STATE_COMMENTS", 3)
+    state = ResolvedState()
+    assert all(state.record_comment(0x1000 + i, None) for i in range(3))
+    assert state.record_comment(0x1000, None) is True  # already recorded
+    assert state.record_comment(0x2000, 0x2000) is False
+    assert len(state.comments) == 3
+    assert ResolvedState.from_json(state.to_json()) == state
+
+
+def test_record_refuses_beyond_the_value_cap(monkeypatch):
+    monkeypatch.setattr(S, "MAX_STATE_VALUES", 2)
+    state = ResolvedState()
+    assert state.record(1, [LLA]) is True and state.record(2, [GPA]) is True
+    assert state.record(3, [LLA]) is False
+    assert state.record(1, [GPA, LLA]) is True  # an existing value may still be replaced
+    assert state.values == {1: (GPA, LLA), 2: (GPA,)}
+    assert state.record(4, []) is False
+    assert ResolvedState.from_json(state.to_json()) == state
+
+
+def test_merge_goes_through_the_caps(monkeypatch):
+    monkeypatch.setattr(S, "MAX_STATE_COMMENTS", 2)
+    state = _sample()
+    other = ResolvedState()
+    other.record_comment(0x500000, None)
+    assert state.merge(other) is False
+    assert (0x500000, None) not in state.comments
+    small = ResolvedState()
+    assert small.merge(_sample()) is True and small == _sample()
+
+
+def test_writer_stays_within_the_size_cap(monkeypatch):
+    limit = 2000
+    monkeypatch.setattr(S, "MAX_STATE_CHARS", limit)
+    state = ResolvedState()
+    results = []
+    for i in range(200):
+        results.append(state.record(0x10000 + i, [Match("ror13", f"module{i}.dll!Function{i}")]))
+        results.append(state.record_comment(0x400000 + i, 0x400000))
+    assert True in results and False in results  # the cap was reached and later entries refused
+    assert len(state.values) < S.MAX_STATE_VALUES and len(state.comments) < S.MAX_STATE_COMMENTS
+    text = state.to_json()
+    assert len(text) <= limit
+    assert ResolvedState.from_json(text) == state
+
+
+def test_size_accounting_bounds_the_written_text():
+    rng = random.Random(0x5123)
+    state = ResolvedState()
+    for _ in range(300):
+        value = rng.randrange(1 << 32)
+        if rng.random() < 0.6:
+            matches = [Match(rng.choice(["ror13", "crc32_wide"]), f"m{rng.randrange(99)}.dll!F{rng.randrange(10**6)}")
+                       for _ in range(rng.randrange(1, 4))]
+            state.record(value, matches)
+        else:
+            state.record_comment(value, rng.choice([None, rng.randrange(1 << 48)]))
+        assert len(state.to_json()) <= state._chars <= len(state.to_json()) + 2
+    built = ResolvedState(values=dict(state.values), comments=set(state.comments))
+    assert len(built.to_json()) <= built._chars <= len(built.to_json()) + 2
+
+
+def test_loaded_state_size_is_an_upper_bound():
+    text = json.dumps(
+        {"format": S.STATE_FORMAT, "version": 1, "values": [["0726774c", [["a", "é" * 50 + "\U0001f600"]]]]},
+        ensure_ascii=False,
+    )
+    state = ResolvedState.from_json(text)
+    assert state._chars >= len(state.to_json())
+    bare = ResolvedState.from_json(json.dumps({"format": S.STATE_FORMAT, "version": 1}))
+    assert bare._chars >= len(bare.to_json())
+
+
+def test_dense_empty_lists_are_refused_before_parsing():
+    text = '{"format":"hashforge-state","version":1,"comments":[' + "[]," * 300000 + "[]]}"
+    with pytest.raises(ParseError, match="objects and arrays"):
+        ResolvedState.from_json(text)
 
 
 def test_missing_lists_default_to_empty():

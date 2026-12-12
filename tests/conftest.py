@@ -27,6 +27,17 @@ assert os.path.dirname(os.path.dirname(os.path.abspath(binaryninja.__file__))) =
     "tests must run against the fake binaryninja package"
 )
 
+# The repository folder and the inner package are both named "hashforge", and the repository
+# root holds Binary Ninja's entry point (__init__.py).  When a single test file is run, pytest's
+# package setup for the root could import that entry point under the name "hashforge"; every
+# later "from hashforge import ..." would then resolve to it.  Importing the inner package here
+# binds the name first.
+import hashforge as _package  # noqa: E402
+
+assert os.path.dirname(os.path.abspath(_package.__file__)) == os.path.join(ROOT, "hashforge"), (
+    "'hashforge' must resolve to the inner package, not to the repository's entry point"
+)
+
 
 @pytest.fixture(autouse=True)
 def _fresh_fake_binaryninja():

@@ -80,7 +80,7 @@ MAX_ALGORITHM_NAME = 64
 ModuleExports = Tuple[str, List[str]]
 ProgressCallback = Callable[[int, int], None]
 
-_ALGORITHM_NAME_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
+_ALGORITHM_NAME_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")  # use fullmatch: "$" also matches before a final newline
 _HEX_KEY_RE = re.compile(r"^[0-9A-Fa-f]{1,8}$")
 _MASK64 = (1 << 64) - 1
 
@@ -163,14 +163,26 @@ def gunzip_capped(blob: bytes, max_output: int = MAX_DECOMPRESSED_BYTES) -> byte
     return output
 
 
-def loads_json(data: Union[bytes, str]) -> object:
-    """Parse JSON from untrusted input; every failure becomes :class:`CorpusError`."""
-    return jsonsafe.loads(data, CorpusError)
+def loads_json(
+    data: Union[bytes, str], *, max_containers: Optional[int] = None, too_dense: str = jsonsafe.TOO_DENSE
+) -> object:
+    """Parse JSON from untrusted input; every failure becomes :class:`CorpusError`.
+
+    ``max_containers`` caps the objects and arrays the document may hold and
+    ``too_dense`` is the message when it holds more (see :func:`~.jsonsafe.loads`).
+    """
+    return jsonsafe.loads(data, CorpusError, max_containers=max_containers, too_dense=too_dense)
 
 
 def _dumps_gzip(document: object) -> bytes:
+    """Serialise ``document``; refuses output the readers would reject as too large."""
     text = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return gzip.compress(text.encode("ascii"), compresslevel=9, mtime=0)
+    if len(text) > MAX_DECOMPRESSED_BYTES:
+        raise CorpusError(f"document would exceed {MAX_DECOMPRESSED_BYTES} bytes")
+    blob = gzip.compress(text.encode("ascii"), compresslevel=9, mtime=0)
+    if len(blob) > MAX_COMPRESSED_BYTES:
+        raise CorpusError(f"compressed document would exceed {MAX_COMPRESSED_BYTES} bytes")
+    return blob
 
 
 def _check_envelope(document: object, expected_format: str) -> dict:
@@ -214,9 +226,15 @@ def encode_exports(modules: Iterable[Tuple[str, Iterable[str]]]) -> bytes:
     """Serialise an export-name corpus to gzip-compressed JSON.
 
     The JSON text is canonical (sorted, de-duplicated); the compressed bytes
-    are reproducible for a given zlib implementation.
+    are reproducible for a given zlib implementation.  A corpus that
+    :func:`decode_exports` would reject (too many modules or names, too large)
+    raises :class:`CorpusError` instead of being written.
     """
     normalized = merge_exports(modules)
+    if len(normalized) > MAX_MODULES:
+        raise CorpusError(f"more than {MAX_MODULES} modules")
+    if sum(len(names) for _, names in normalized) > MAX_LABELS:
+        raise CorpusError(f"more than {MAX_LABELS} export names")
     document = {
         "format": FORMAT_EXPORTS,
         "version": FORMAT_VERSION,
@@ -227,7 +245,14 @@ def encode_exports(modules: Iterable[Tuple[str, Iterable[str]]]) -> bytes:
 
 def decode_exports(blob: bytes, *, max_decompressed: int = MAX_DECOMPRESSED_BYTES) -> List[ModuleExports]:
     """Parse a ``hashforge-exports`` blob; raises :class:`CorpusError` when malformed."""
-    document = _check_envelope(loads_json(gunzip_capped(blob, max_decompressed)), FORMAT_EXPORTS)
+    # a valid document holds the top-level object, "modules" and one list per module
+    text = gunzip_capped(blob, max_decompressed)
+    parsed = loads_json(
+        text,
+        max_containers=MAX_MODULES + 2,
+        too_dense=f"the document holds more objects and arrays than a corpus of at most {MAX_MODULES} modules can",
+    )
+    document = _check_envelope(parsed, FORMAT_EXPORTS)
     modules = document.get("modules")
     if not isinstance(modules, dict):
         raise CorpusError("'modules' must be an object")
@@ -377,7 +402,7 @@ class CorpusLookup:
             return label_ids[label]  # type: ignore[index]
 
         def parse_key(key: object) -> int:
-            if not isinstance(key, str) or not _HEX_KEY_RE.match(key):
+            if not isinstance(key, str) or not _HEX_KEY_RE.fullmatch(key):
                 raise CorpusError(f"invalid hash key {key!r}")
             return int(key, 16)
 
@@ -387,7 +412,7 @@ class CorpusLookup:
             entries.append((hash_value, algorithm_id, intern(label)))
 
         for algorithm, table in mapping.items():
-            if not isinstance(algorithm, str) or not _ALGORITHM_NAME_RE.match(algorithm):
+            if not isinstance(algorithm, str) or not _ALGORITHM_NAME_RE.fullmatch(algorithm):
                 raise CorpusError(f"invalid algorithm name {algorithm!r}")
             if not isinstance(table, Mapping):
                 raise CorpusError(f"table for {algorithm!r} must be an object")
@@ -535,7 +560,15 @@ class CorpusLookup:
         return primary, collisions
 
     def to_bytes(self) -> bytes:
-        """Serialise to gzip-compressed ``hashforge-hashdb`` JSON (canonical key order)."""
+        """Serialise to gzip-compressed ``hashforge-hashdb`` JSON (canonical key order).
+
+        A database that :meth:`from_bytes` would reject (too many entries or
+        labels, too large) raises :class:`CorpusError` instead of being written.
+        """
+        if len(self) > MAX_ENTRIES:
+            raise CorpusError(f"more than {MAX_ENTRIES} entries")
+        if len(self._labels) > MAX_LABELS:
+            raise CorpusError(f"more than {MAX_LABELS} distinct labels")
         primary, collisions = self.to_mapping()
         document: Dict[str, object] = {
             "format": FORMAT_HASHDB,
