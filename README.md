@@ -358,6 +358,12 @@ grateful to them for sharing their work. The tools below are more mature, and
 HashDB in particular knows far more algorithms; HashForge is a modest,
 independent helper that covers only part of the same ground.
 
+Inside Binary Ninja it adds a one-step resolve across a whole function or the
+program, a scan of data segments for tables of known hashes, recovery of a
+32-bit XOR or additive key and the rotation count of a generic rotate-add hash
+from known name and hash samples, and a small sandboxed description language
+for an unknown hash routine.
+
 - [HashDB for IDA](https://github.com/OALabs/hashdb-ida) by OALabs
   (BSD-3-Clause), together with the HashDB lookup service and its
   community-maintained collection of hash algorithms, resolves hashes from IDA
@@ -367,6 +373,9 @@ independent helper that covers only part of the same ground.
   (`cxiao/hashdb_bn`, BSD-3-Clause), maintained by cxiao as a fork of
   [OALabs/hashdb-bn](https://github.com/OALabs/hashdb-bn), which Vector 35
   originally wrote, brings HashDB lookups to Binary Ninja.
+- [binjaextras](https://github.com/xorhex/binjaextras) by xorhex (MIT) is a
+  collection of Binary Ninja features for Windows malware analysis that
+  includes offline API-hash lookups.
 - `shellcode_hashes` in [flare-ida](https://github.com/mandiant/flare-ida) by
   Mandiant (Apache-2.0) builds a database of precomputed API-name hashes and
   searches IDA Pro databases for them.
