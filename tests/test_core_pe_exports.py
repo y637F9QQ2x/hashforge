@@ -219,3 +219,15 @@ def test_fuzz_parser_only_raises_parse_error():
         assert len(exports.names) <= P.MAX_EXPORT_NAMES
         assert all(name.isascii() and name.isprintable() and " " not in name for name in exports.names)
     assert parsed > 100
+
+
+def test_aliased_name_pointers_decode_one_name_once():
+    image = build_pe([b"SharedName"] + [b"Other%d" % index for index in range(299)])
+    first = struct.unpack_from("<I", image.data, image.names_table)[0]
+    for index in range(300):
+        image.u32(image.names_table + index * 4, first)
+    result = parse_pe_exports(image.bytes())
+    assert result.names == ("SharedName",) and result.skipped == 0
+    # distinct pointers to equal text are reported once as well; table order is kept
+    duplicate = build_pe([b"Beta", b"Alpha", b"Beta"])
+    assert parse_pe_exports(duplicate.bytes()).names == ("Beta", "Alpha")

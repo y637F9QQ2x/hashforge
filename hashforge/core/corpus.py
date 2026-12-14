@@ -38,7 +38,7 @@ from typing import Callable, Collection, Dict, Iterable, Iterator, List, Mapping
 
 from . import jsonsafe
 from .algorithms import MASK32, Algorithm, BUILTIN_ALGORITHMS, get_algorithm
-from .errors import CorpusError, HashForgeError
+from .errors import CorpusError, HashForgeError, shorten
 
 __all__ = [
     "FORMAT_EXPORTS",
@@ -90,6 +90,8 @@ CheckCallback = Callable[[], None]
 
 #: Entries processed between two calls of a :data:`CheckCallback`.
 _CHECK_EVERY = 1 << 16
+#: Names hashed between two calls of a :data:`CheckCallback` while a lookup is built.
+_BUILD_CHECK_EVERY = 1 << 10
 
 _ALGORITHM_NAME_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")  # use fullmatch: "$" also matches before a final newline
 _HEX_KEY_RE = re.compile(r"^[0-9A-Fa-f]{1,8}$")
@@ -274,15 +276,15 @@ def decode_exports(blob: bytes, *, max_decompressed: int = MAX_DECOMPRESSED_BYTE
     for module, names in modules.items():
         canonical = normalize_module_name(module)
         if canonical is None or canonical != module:
-            raise CorpusError(f"invalid module name {module!r}")
+            raise CorpusError(f"invalid module name {shorten(module)}")
         if not isinstance(names, list):
-            raise CorpusError(f"exports of {module!r} must be a list")
+            raise CorpusError(f"exports of {shorten(module)} must be a list")
         total += len(names)
         if total > MAX_LABELS:
             raise CorpusError(f"more than {MAX_LABELS} export names")
         for name in names:
             if not is_valid_export_name(name):
-                raise CorpusError(f"invalid export name in {module!r}")
+                raise CorpusError(f"invalid export name in {shorten(module)}")
         result.append((module, list(names)))
     return result
 
@@ -343,6 +345,45 @@ class _HashIndex:
         return zip(self._keys, self._values)
 
 
+def _hash_algorithm(item: int) -> int:
+    return item >> 32
+
+
+def _sort_packed(packed: Iterable[int], *, unique: bool, check: Optional[CheckCallback] = None) -> List[int]:
+    """Sort ``(hash << 64) | (algorithm_id << 32) | label_id`` ints by ``(hash, algorithm_id)``.
+
+    The items are first spread over 256 buckets by the top byte of the hash,
+    and each bucket is sorted on its own: no single C-level sort runs over
+    millions of items (holding the GIL for seconds), and ``check()`` is called
+    every 65,536 items.  With ``unique`` the items are already distinct and sorted
+    whole (label ids grow in insertion order); otherwise duplicates are dropped
+    and items that share a hash and an algorithm keep their given order.
+    Raises :class:`HashForgeError` for an item whose hash is out of range.
+    """
+    buckets: List[List[int]] = [[] for _ in range(256)]
+    for position, item in enumerate(packed):
+        if check is not None and position and not position % _CHECK_EVERY:
+            check()
+        hash_value = item >> 64
+        if item < 0 or hash_value > MASK32:
+            raise HashForgeError("corpus entry out of range")
+        buckets[hash_value >> 24].append(item)
+    result: List[int] = []
+    pending = 0
+    for index, bucket in enumerate(buckets):
+        pending += len(bucket)
+        if check is not None and pending >= _CHECK_EVERY:
+            check()
+            pending = 0
+        if unique:
+            bucket.sort()
+        else:
+            bucket = sorted(dict.fromkeys(bucket), key=_hash_algorithm)
+        result.extend(bucket)
+        buckets[index] = []
+    return result
+
+
 class CorpusLookup:
     """Immutable hash database: ``(algorithm, 32-bit hash) -> module!export`` labels."""
 
@@ -371,8 +412,7 @@ class CorpusLookup:
         # Sorting on (hash, algorithm) alone is stable, so colliding labels stay
         # in the given order instead of being reordered by their label index
         # (which would change the primary label after a reload or a merge).
-        unique = sorted(dict.fromkeys(packed), key=lambda item: item >> 32)
-        self._index = _HashIndex(unique)
+        self._index = _HashIndex(_sort_packed(packed, unique=False))
 
     def _set_names(self, algorithms: Iterable[str], labels: Iterable[str]) -> None:
         algorithm_list = list(algorithms)
@@ -398,6 +438,20 @@ class CorpusLookup:
         if packed and (packed[0] < 0 or packed[-1] >> 64 > MASK32):
             raise HashForgeError("corpus entry out of range")
         self._index = _HashIndex(packed)
+        return self
+
+    @classmethod
+    def _from_packed(
+        cls,
+        algorithms: Sequence[str],
+        labels: Sequence[str],
+        packed: Iterable[int],
+        check: Optional[CheckCallback] = None,
+    ) -> "CorpusLookup":
+        """Like the constructor, for packed ints whose algorithm and label indexes are in range."""
+        self = cls.__new__(cls)
+        self._set_names(algorithms, labels)
+        self._index = _HashIndex(_sort_packed(packed, unique=False, check=check))
         return self
 
     @classmethod
@@ -427,7 +481,10 @@ class CorpusLookup:
         algorithm_ids: Dict[str, int] = {}
         labels: List[str] = []
         label_ids: Dict[str, int] = {}
-        entries: List[Tuple[int, int, int]] = []
+        # packed (hash << 64) | (algorithm_id << 32) | label_id ints; the dict drops a
+        # repeated entry at once (it costs no memory) and keeps the first-seen order
+        entries: Dict[int, None] = {}
+        added = 0
 
         def intern(label: object) -> int:
             if not _valid_label(label):
@@ -443,22 +500,23 @@ class CorpusLookup:
 
         def parse_key(key: object) -> int:
             if not isinstance(key, str) or not _HEX_KEY_RE.fullmatch(key):
-                raise CorpusError(f"invalid hash key {key!r}")
+                raise CorpusError(f"invalid hash key {shorten(key)}")
             return int(key, 16)
 
         def add(hash_value: int, algorithm_id: int, label: object) -> None:
-            count = len(entries)
-            if count >= MAX_ENTRIES:
+            nonlocal added
+            if added >= MAX_ENTRIES:
                 raise CorpusError(f"more than {MAX_ENTRIES} entries")
-            if check is not None and not count % _CHECK_EVERY:
+            if check is not None and not added % _CHECK_EVERY:
                 check()
-            entries.append((hash_value, algorithm_id, intern(label)))
+            added += 1
+            entries[(hash_value << 64) | (algorithm_id << 32) | intern(label)] = None
 
         for algorithm, table in mapping.items():
             if not isinstance(algorithm, str) or not _ALGORITHM_NAME_RE.fullmatch(algorithm):
-                raise CorpusError(f"invalid algorithm name {algorithm!r}")
+                raise CorpusError(f"invalid algorithm name {shorten(algorithm)}")
             if not isinstance(table, Mapping):
-                raise CorpusError(f"table for {algorithm!r} must be an object")
+                raise CorpusError(f"table for {shorten(algorithm)} must be an object")
             algorithm_id = len(algorithms)
             algorithm_ids[algorithm] = algorithm_id
             algorithms.append(algorithm)
@@ -469,9 +527,9 @@ class CorpusLookup:
                 # a dict keeps this linear in the number of algorithms (list.index was quadratic)
                 collision_id = algorithm_ids.get(algorithm) if isinstance(algorithm, str) else None
                 if collision_id is None:
-                    raise CorpusError(f"collisions for unknown algorithm {algorithm!r}")
+                    raise CorpusError(f"collisions for unknown algorithm {shorten(algorithm)}")
                 if not isinstance(table, Mapping):
-                    raise CorpusError(f"collisions for {algorithm!r} must be an object")
+                    raise CorpusError(f"collisions for {shorten(algorithm)} must be an object")
                 algorithm_id = collision_id
                 for key, extra in table.items():
                     hash_value = parse_key(key)
@@ -479,7 +537,7 @@ class CorpusLookup:
                         raise CorpusError("collision entries must be lists")
                     for label in extra:
                         add(hash_value, algorithm_id, label)
-        return cls(algorithms, labels, entries)
+        return cls._from_packed(algorithms, labels, entries, check)
 
     @classmethod
     def from_bytes(
@@ -544,25 +602,37 @@ class CorpusLookup:
         algorithm_ids: Dict[str, int] = {}
         labels: List[str] = []
         label_ids: Dict[str, int] = {}
-        entries: List[Tuple[int, int, int]] = []
+        # one packed int per entry (no tuple), remapped through small per-source tables
+        packed: List[int] = []
+        append = packed.append
         seen = 0
         for lookup in sources:
             for algorithm in lookup.algorithms:
                 if algorithm not in algorithm_ids and algorithm not in excluded:
                     algorithm_ids[algorithm] = len(algorithms)
                     algorithms.append(algorithm)
-            for hash_value, algorithm, label in lookup.iter_entries():
+            # source algorithm id -> merged algorithm tag (None: excluded)
+            tags = [None if name in excluded else algorithm_ids[name] << 32 for name in lookup.algorithms]
+            source_labels = lookup._labels
+            label_map: List[int] = [-1] * len(source_labels)
+            for hash_value, item in lookup._index.items():
                 if check is not None and not seen % _CHECK_EVERY:
                     check()
                 seen += 1
-                if algorithm in excluded:
+                tag = tags[item >> 32]
+                if tag is None:
                     continue
-                label_id = label_ids.get(label)
-                if label_id is None:
-                    label_id = label_ids[label] = len(labels)
-                    labels.append(label)
-                entries.append((hash_value, algorithm_ids[algorithm], label_id))
-        return cls(algorithms, labels, entries)
+                source_id = item & MASK32
+                label_id = label_map[source_id]
+                if label_id < 0:
+                    label = source_labels[source_id]
+                    label_id = label_ids.get(label, -1)
+                    if label_id < 0:
+                        label_id = label_ids[label] = len(labels)
+                        labels.append(label)
+                    label_map[source_id] = label_id
+                append((hash_value << 64) | tag | label_id)
+        return cls._from_packed(algorithms, labels, packed, check)
 
     # -- queries ----------------------------------------------------------
 
@@ -638,6 +708,21 @@ class CorpusLookup:
 
     # -- serialisation ----------------------------------------------------
 
+    def _minimum_json_size(self) -> int:
+        """A lower bound of the JSON text :meth:`to_bytes` writes, computed without building it.
+
+        A primary entry takes at least ``"xxxxxxxx":"label",`` (label + 14
+        characters), a collision at least ``"label",`` (label + 3).
+        """
+        lengths = [len(label) for label in self._labels]
+        size = 0
+        previous = -1
+        for key, item in self._index.items():
+            slot = (key << 32) | (item >> 32)
+            size += lengths[item & MASK32] + (3 if slot == previous else 14)
+            previous = slot
+        return size
+
     def to_mapping(self) -> Tuple[Dict[str, Dict[str, str]], Dict[str, Dict[str, List[str]]]]:
         """Return ``(algorithms, collisions)`` in the on-disk layout."""
         primary: Dict[str, Dict[str, str]] = {name: {} for name in self._algorithms}
@@ -664,6 +749,12 @@ class CorpusLookup:
             raise CorpusError(f"more than {MAX_ENTRIES} entries")
         if len(self._labels) > MAX_LABELS:
             raise CorpusError(f"more than {MAX_LABELS} distinct labels")
+        minimum = self._minimum_json_size()
+        if minimum > MAX_DECOMPRESSED_BYTES:
+            raise CorpusError(
+                f"the hash database would take more than {minimum} bytes of JSON, more than the "
+                f"{MAX_DECOMPRESSED_BYTES} bytes a database may hold; enable fewer algorithms or use a smaller corpus"
+            )
         primary, collisions = self.to_mapping()
         document: Dict[str, object] = {
             "format": FORMAT_HASHDB,
@@ -712,8 +803,11 @@ class CorpusBuilder:
         self,
         modules: Iterable[Tuple[str, Iterable[str]]] = (),
         algorithms: Optional[Iterable[AlgorithmSpec]] = None,
+        *,
+        check: Optional[CheckCallback] = None,
     ) -> None:
         self._algorithms = _resolve_algorithms(algorithms)
+        self._check = check
         self._labels: Dict[str, Tuple[str, str]] = {}
         self.skipped = 0
         self.hash_errors: Dict[str, int] = {}
@@ -748,17 +842,25 @@ class CorpusBuilder:
             added += 1
         return added
 
-    def build_lookup(self, on_progress: Optional[ProgressCallback] = None) -> CorpusLookup:
+    def build_lookup(
+        self, on_progress: Optional[ProgressCallback] = None, check: Optional[CheckCallback] = None
+    ) -> CorpusLookup:
         """Hash all labels with all algorithms and return the in-memory lookup.
 
-        ``on_progress(done, total)`` is called after each algorithm; it may raise
-        to abort the build.  Names an algorithm refuses (for example a custom
+        ``on_progress(done, total)`` is called after each algorithm and
+        ``check()`` (default: the one given to the constructor), when given,
+        after every 1,024 names of an algorithm and while the entries are
+        sorted (an expensive
+        custom algorithm can take seconds for 1,024 names); both may raise to
+        abort the build.  Names an algorithm refuses (for example a custom
         program hitting its step limit) are skipped and counted per algorithm in
         :attr:`hash_errors`.
 
         More than :data:`MAX_BUILD_ENTRIES` hash entries (export names x
         algorithms) raise :class:`CorpusError` before anything is hashed.
         """
+        if check is None:
+            check = self._check
         planned = len(self._labels) * len(self._algorithms)
         if planned > MAX_BUILD_ENTRIES:
             raise CorpusError(
@@ -775,20 +877,24 @@ class CorpusBuilder:
         for algorithm_id, algorithm in enumerate(self._algorithms):
             failures = 0
             tag = algorithm_id << 32
-            if algorithm.uses_module:
-                hash_pair = algorithm.hash
-                for label_id, (export, module) in enumerate(pairs):
-                    try:
-                        append((hash_pair(export, module) << 64) | tag | label_id)
-                    except HashForgeError:
-                        failures += 1
-            else:
-                hash_name = algorithm.name_hasher()
-                for label_id, (export, _module) in enumerate(pairs):
-                    try:
-                        append((hash_name(export) << 64) | tag | label_id)
-                    except HashForgeError:
-                        failures += 1
+            hash_pair = algorithm.hash if algorithm.uses_module else None
+            hash_name = None if algorithm.uses_module else algorithm.name_hasher()
+            for base in range(0, len(pairs), _BUILD_CHECK_EVERY):
+                if check is not None and base:
+                    check()
+                chunk = enumerate(pairs[base:base + _BUILD_CHECK_EVERY], base)
+                if hash_pair is not None:
+                    for label_id, (export, module) in chunk:
+                        try:
+                            append((hash_pair(export, module) << 64) | tag | label_id)
+                        except HashForgeError:
+                            failures += 1
+                else:
+                    for label_id, (export, _module) in chunk:
+                        try:
+                            append((hash_name(export) << 64) | tag | label_id)  # type: ignore[misc]
+                        except HashForgeError:
+                            failures += 1
             if failures:
                 self.hash_errors[algorithm.name] = failures
             if on_progress is not None:
@@ -796,8 +902,9 @@ class CorpusBuilder:
         # Every (algorithm, label) pair is hashed once, so there are no duplicates, and
         # label ids grow within each algorithm: a plain sort gives the (hash, algorithm)
         # order with colliding labels in the order they were added.
-        packed.sort()
-        return CorpusLookup._from_sorted_packed(self.algorithms, labels, packed)
+        ordered = _sort_packed(packed, unique=True, check=check)
+        del packed, append
+        return CorpusLookup._from_sorted_packed(self.algorithms, labels, ordered)
 
     def build(self) -> Dict[str, Dict[str, str]]:
         """``{algorithm: {hex_hash: "module!export"}}`` (primary label per hash)."""

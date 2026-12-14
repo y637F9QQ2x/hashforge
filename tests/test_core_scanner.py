@@ -249,3 +249,28 @@ def test_fuzz_scanner_never_raises():
             offsets = [entry.offset for entry in hit.entries]
             assert offsets == list(range(hit.offset, hit.offset + hit.count * word_size, word_size))
             assert all(LOOKUP.lookup("ror13", entry.value) == entry.name for entry in hit.entries)
+
+
+def test_a_miss_after_a_table_cut_at_the_cap_ends_the_table():
+    # exactly MAX_TABLE_ENTRIES hits, a gap, then one isolated known hash: the lone
+    # word is no "continuation" of the table and min_run must reject it
+    data = _repeating(MAX_TABLE_ENTRIES) + bytes(12) + struct.pack("<I", HASHES[5])
+    hits = scan_tables_with(data, 4, _resolve_ror13)
+    assert [(hit.offset, hit.count) for hit in hits] == [(0, MAX_TABLE_ENTRIES)]
+
+
+def test_a_budget_too_small_for_another_table_stops_the_scan():
+    calls = []
+
+    def counting(value):
+        calls.append(value)
+        return _resolve_ror13(value)
+
+    data = _repeating(5) + bytes(4) + _repeating(10)
+    hits = scan_tables_with(data, 4, counting, max_entries=7)
+    assert [(hit.offset, hit.count) for hit in hits] == [(0, 5)]
+    assert len(calls) == 6  # 2 entries left < min_run 3: nothing after the gap is read
+    # a continuation of a table cut at the cap may still use the rest of the budget
+    hits = scan_tables_with(_repeating(MAX_TABLE_ENTRIES + 2), 4, _resolve_ror13, max_entries=MAX_TABLE_ENTRIES + 2)
+    assert [hit.count for hit in hits] == [MAX_TABLE_ENTRIES, 2]
+    assert scan_tables_with(_repeating(10), 4, _resolve_ror13, max_entries=2) == []

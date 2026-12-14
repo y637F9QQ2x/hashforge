@@ -8,7 +8,8 @@ values (so zero-filled or repeated filler words never form a table).
 Work is bounded: a run longer than :data:`MAX_TABLE_ENTRIES` is reported as
 several consecutive tables (each continuation directly follows the previous
 one), and a scan stops once ``max_hits`` tables or ``max_entries`` table
-entries have been reported.
+entries have been reported, or once fewer than ``min_run`` entries of that
+budget are left, so that no further table could be reported.
 """
 
 from __future__ import annotations
@@ -134,13 +135,19 @@ def scan_tables_with(
         entries_total += len(run)
         return True
 
-    def exhausted() -> bool:
-        return len(hits) >= max_hits or entries_total >= max_entries
+    def exhausted(continuing: bool = False) -> bool:
+        if len(hits) >= max_hits or entries_total >= max_entries:
+            return True
+        # a new table needs at least ``min_run`` entries: once fewer are left in
+        # the budget, only the continuation of a table that was cut can be reported
+        return not continuing and max_entries - entries_total < min_run
 
     stopped = False
     countdown = poll_every
     words_done = 0
     for phase in range(0, word_size, step):
+        if exhausted():
+            break
         usable = (len(view) - phase) // word_size * word_size
         if usable <= 0:
             continue
@@ -154,13 +161,15 @@ def scan_tables_with(
                 if len(run) >= table_cap or entries_total + len(run) >= max_entries:
                     continued = flush(run, continued)
                     run = []
-                    if exhausted():
+                    if exhausted(continued):
                         break
-            elif run:
-                flush(run, continued)
-                run = []
-                continued = False
-                if exhausted():
+            else:
+                was_run = bool(run)
+                if was_run:
+                    flush(run, continued)
+                    run = []
+                continued = False  # a miss always ends the table, even right after a cut at the cap
+                if was_run and exhausted():
                     break
             offset += word_size
             countdown -= 1

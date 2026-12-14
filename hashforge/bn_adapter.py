@@ -97,10 +97,38 @@ def view_key(bv: object) -> object:
         return ("file", getattr(getattr(bv, "file", None), "filename", id(bv)))
 
 
+def is_big_endian(bv: object) -> bool:
+    """True when the view's default byte order is big-endian (False when it cannot be read)."""
+    try:
+        endianness = bv.endianness  # type: ignore[attr-defined]
+    except Exception:
+        return False
+    big = getattr(getattr(binaryninja, "Endianness", None), "BigEndian", 1)
+    return bool(endianness == big)
+
+
+def _project_file_name(bv: object) -> str:
+    """Name of the project file the view was opened from, or "" outside a project."""
+    try:
+        project_file = getattr(bv, "project_file", None) or getattr(bv.file, "project_file", None)  # type: ignore[attr-defined]
+        name = project_file.name if project_file is not None else ""
+    except Exception:
+        return ""
+    if not isinstance(name, str):
+        return ""
+    if name.lower().endswith(".bndb"):  # a database stored in the project: "<binary>.bndb"
+        name = name[: -len(".bndb")]
+    return name
+
+
 def module_name(bv: object) -> str:
-    """Lower-case file name of the binary (``kernel32.dll`` for a DLL)."""
+    """Lower-case file name of the binary (``kernel32.dll`` for a DLL).
+
+    In a Binary Ninja project ``original_filename`` is the path of the staged
+    copy inside the project directory, so the project file's name is used.
+    """
     file = bv.file  # type: ignore[attr-defined]
-    path = file.original_filename or file.filename or ""
+    path = _project_file_name(bv) or file.original_filename or file.filename or ""
     return os.path.basename(path.replace("\\", "/")).lower()
 
 
@@ -219,6 +247,15 @@ def _undo_group(bv: object):
     return transaction() if transaction is not None else contextlib.nullcontext()
 
 
+#: Values annotated between two cancellation polls while comments are written.
+WRITE_POLL_EVERY = 256
+
+
+def _cancel_poll(should_cancel: Optional[ShouldCancel], processed: int) -> bool:
+    """True when the user cancelled; asked once every :data:`WRITE_POLL_EVERY` annotated values."""
+    return bool(not processed % WRITE_POLL_EVERY and should_cancel is not None and should_cancel())
+
+
 def _warn_state_full(values: int, comments: int) -> None:
     if comments:
         log("warn", f"HashForge state is full; {comments} further comment(s) were not written")
@@ -258,7 +295,9 @@ def resolve_functions(
 
     Constants are collected first; a function whose instructions or IL cannot
     be read is skipped (counted in ``skipped``).  Comments are then written in
-    one undo group and the state is persisted in the view's metadata.  Raises
+    one undo group and the state is persisted in the view's metadata; a
+    cancel while they are written stops the writing (polled every
+    :data:`WRITE_POLL_EVERY` values) and keeps what was written.  Raises
     :class:`StoredStateError`, before anything is written, when the view holds
     state that cannot be read.
     """
@@ -288,12 +327,22 @@ def resolve_functions(
 
     refused_values = set()
     refused_comments = 0
+    processed = 0
+    stopped = False
+    # a cancel that came before the writing keeps its partial results whole
+    write_cancel = None if result.cancelled else should_cancel
     with _STATE_LOCK:
         state = load_state(bv, strict=True)
         try:
             with _undo_group(bv):
                 for func, resolved in per_function:
+                    if stopped:
+                        break
                     for item in resolved:
+                        processed += 1
+                        if _cancel_poll(write_cancel, processed):
+                            result.cancelled = stopped = True
+                            break
                         if not state.record(item.ref.value, item.matches):
                             refused_values.add(item.ref.value)
                         if not options.add_comments:
@@ -376,7 +425,7 @@ def scan_view(
     should_cancel: Optional[ShouldCancel] = None,
     progress: Optional[Progress] = None,
 ) -> ScanResult:
-    """Find hash tables in readable segments and comment every entry.
+    """Find hash tables (words in the view's byte order) in readable segments and comment every entry.
 
     At most :data:`MAX_SCAN_ENTRIES` table entries are reported.  Cancelling
     keeps the tables found so far; they are annotated.  Raises
@@ -390,6 +439,7 @@ def scan_view(
     total = sum(length for _, length in plan) * len(word_sizes)
     done_before = 0
     used = 0
+    big_endian = is_big_endian(bv)
 
     def cancelled() -> bool:
         return should_cancel is not None and bool(should_cancel())
@@ -399,14 +449,14 @@ def scan_view(
             if cancelled():
                 result.cancelled = True
                 break
-            if used >= budget:
+            if budget - used < min_run:  # no further table fits in the budget
                 break
             report = None
             if progress is not None:
                 report = functools.partial(_report_scan, progress, done_before, total)
             hits = scan_tables_with(
-                data, word_size, resolver.resolve_word, min_run=min_run, max_entries=budget - used,
-                should_stop=should_cancel, progress=report,
+                data, word_size, resolver.resolve_word, min_run=min_run, big_endian=big_endian,
+                max_entries=budget - used, should_stop=should_cancel, progress=report,
             )
             for hit in hits:
                 result.tables.append((start, hit))
@@ -417,21 +467,37 @@ def scan_view(
             if cancelled():
                 result.cancelled = True
                 break
-        if result.cancelled or used >= budget:
+        if result.cancelled or budget - used < min_run:
             break
     if used >= budget:
         log("warn", f"stopped after {budget} hash-table entries; later tables were not scanned")
+    elif budget - used < min_run:
+        log(
+            "warn",
+            f"stopped after {used} hash-table entries: the {budget - used} left of the limit of {budget} cannot "
+            f"hold a table of {min_run}; later tables were not scanned",
+        )
     if not result.tables:
         return result
 
     refused_values = set()
     refused_comments = 0
+    processed = 0
+    stopped = False
+    # a cancel that came before the writing keeps its partial results whole
+    write_cancel = None if result.cancelled else should_cancel
     with _STATE_LOCK:
         state = load_state(bv, strict=True)
         try:
             with _undo_group(bv):
                 for start, hit in result.tables:
+                    if stopped:
+                        break
                     for entry in hit.entries:
+                        processed += 1
+                        if _cancel_poll(write_cancel, processed):
+                            result.cancelled = stopped = True
+                            break
                         matches = resolver.resolve(entry.value)  # non-empty: the scanner resolved this word
                         if not state.record(entry.value, matches):
                             refused_values.add(entry.value)

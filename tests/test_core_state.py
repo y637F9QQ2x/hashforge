@@ -211,3 +211,19 @@ def test_fuzz_state_parser_only_raises_parse_error():
         except ParseError:
             continue
         assert all(0 <= value <= 0xFFFFFFFF for value in state.values)
+
+
+def test_invalid_value_key_message_is_short():
+    document = json.loads(_document())
+    document["values"][0][0] = "x" * 5_000_000
+    with pytest.raises(ParseError) as info:
+        ResolvedState.from_json(json.dumps(document))
+    assert len(str(info.value)) < 200 and "5000000 characters" in str(info.value)
+
+
+def test_shorten_keeps_short_values_and_cuts_long_ones():
+    from hashforge.core.errors import shorten
+
+    assert shorten("abc") == "'abc'" and shorten(12) == "12"
+    assert shorten("y" * 61) == repr("y" * 60) + "... (61 characters)"
+    assert shorten(list(range(100))).endswith("characters)") and len(shorten(list(range(100)))) < 90

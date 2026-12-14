@@ -12,7 +12,7 @@ import os
 import threading
 import traceback
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import binaryninja
 from binaryninja import BackgroundTaskThread, BinaryViewType, MessageBoxButtonSet, MessageBoxIcon, PluginCommand, Settings
@@ -21,7 +21,18 @@ from . import bn_adapter as adapter
 from .core.algorithms import BUILTIN_ALGORITHMS, MASK32, Algorithm, algorithm_names
 from .core.annotate import identify_report, resolution_report, table_report
 from .core.config import parse_custom_algorithms, parse_pairs, parse_xor_key, select_algorithms
-from .core.corpus import CorpusBuilder, CorpusLookup, ModuleExports, decode_exports, encode_exports, merge_exports
+from .core.corpus import (
+    MAX_DECOMPRESSED_BYTES,
+    MAX_LABELS,
+    CorpusBuilder,
+    CorpusLookup,
+    ModuleExports,
+    decode_exports,
+    encode_exports,
+    is_valid_export_name,
+    merge_exports,
+    normalize_module_name,
+)
 from .core.errors import CorpusError, ParseError
 from .core.pe_exports import parse_pe_exports
 from .core.resolver import DEFAULT_MIN_VALUE, Resolver
@@ -318,9 +329,22 @@ class CorpusManager:
             modules = load_user_corpus(user_path)
         except (ParseError, OSError) as exc:
             warnings.append(f"user corpus ignored: {exc}")
-        builder = CorpusBuilder(merge_exports(modules), config.algorithms)
+        algorithms = config.algorithms
+        last = [0, len(algorithms)]
+
+        def report(done: int, total: int) -> None:
+            last[0], last[1] = done, total
+            if on_progress is not None:
+                on_progress(done, total)
+
+        def poll() -> None:
+            # polled while one algorithm hashes a large corpus: repeat the last report
+            if on_progress is not None:
+                on_progress(last[0], last[1])
+
+        builder = CorpusBuilder(merge_exports(modules), algorithms, check=poll)
         try:
-            lookup = builder.build_lookup(on_progress)
+            lookup = builder.build_lookup(report)
         except CorpusError as exc:  # over the build budget: say why instead of failing the command
             warnings.append(f"user corpus not hashed: {exc}")
             lookup = CorpusLookup.empty()
@@ -379,6 +403,8 @@ class HashForgeTask(BackgroundTaskThread):
 
     def run(self) -> None:
         try:
+            # hashforge.inlineRendering takes effect the next time any command runs
+            adapter.INLINE.enabled = read_config().inline
             self.outcome = self._work(self)
         except _Cancelled:
             adapter.log("info", f"{self.title}: cancelled")
@@ -641,9 +667,20 @@ def cmd_import_folder(bv: Any) -> Optional[HashForgeTask]:
                 f"{directory} holds more than {MAX_DIRECTORY_FILES} PE files; "
                 f"only the first {MAX_DIRECTORY_FILES} (sorted by name) are read",
             )
-        modules: List[ModuleExports] = []
+        # Names are merged per module as each file is read, so only distinct
+        # names stay in memory; reading stops once the corpus caps are reached.
+        merged: Dict[str, set] = {}
+        names_total = 0
+        chars_total = 0
         failures: List[str] = []
         for index, path in enumerate(files):
+            if names_total > MAX_LABELS or chars_total > MAX_DECOMPRESSED_BYTES:
+                adapter.log(
+                    "warn",
+                    f"stopped after {index} of {len(files)} file(s): the export names read so far already "
+                    f"exceed the corpus limits ({MAX_LABELS} names, {MAX_DECOMPRESSED_BYTES} bytes)",
+                )
+                break
             task.check(f"reading export tables ({index + 1}/{len(files)})")
             name = os.path.basename(path)
             try:
@@ -651,8 +688,16 @@ def cmd_import_folder(bv: Any) -> Optional[HashForgeTask]:
             except (ParseError, OSError) as exc:
                 failures.append(f"{name}: {exc}")
                 continue
-            if exports.names:
-                modules.append((name.lower(), list(exports.names)))
+            module = normalize_module_name(name)
+            if module is None:
+                continue
+            bucket = merged.setdefault(module, set())
+            for export in exports.names:
+                if export not in bucket and is_valid_export_name(export):
+                    bucket.add(export)
+                    names_total += 1
+                    chars_total += len(export) + len(module) + 4
+        modules: List[ModuleExports] = [(module, sorted(names)) for module, names in sorted(merged.items()) if names]
         for failure in failures[:20]:
             adapter.log("debug", f"skipped {failure}")
         if not modules:
@@ -743,7 +788,9 @@ COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], .
 
 def _on_view_ready(bv: Any) -> None:
     try:
-        adapter.restore_inline(bv, read_config().inline)
+        inline = read_config().inline
+        adapter.INLINE.enabled = inline
+        adapter.restore_inline(bv, inline)
     except Exception as exc:
         adapter.log("warn", f"could not restore inline labels: {exc}")
 

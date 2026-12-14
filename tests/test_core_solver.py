@@ -103,3 +103,17 @@ def test_identification_descriptions():
     assert Identification("crc32", "plain").describe() == "crc32"
     assert Identification("crc32", "xor", 0xDEAD).describe() == "crc32 ^ 0x0000dead"
     assert Identification("djb2", "add", 1).describe() == "djb2 + 0x00000001"
+
+
+def test_readme_identify_example_is_explained():
+    import os
+    import re
+
+    from hashforge.core.config import parse_pairs
+
+    readme = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "README.md")
+    with open(readme, encoding="utf-8") as handle:
+        text = handle.read()
+    example = re.search(r"Identify hash algorithm\.\.\.` \| Asks for samples such as `([^`]+)`", text)
+    assert example is not None
+    assert identify(parse_pairs(example.group(1)), A.BUILTIN_ALGORITHMS.values())

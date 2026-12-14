@@ -9,7 +9,7 @@ the file is validated before use; malformed images raise :class:`ParseError`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .binreader import Buffer, ByteReader
 from .errors import ParseError
@@ -31,7 +31,7 @@ _NAME_BYTES = bytes(range(0x21, 0x7F))  # printable ASCII without the space
 
 @dataclass(frozen=True)
 class PeExports:
-    """Names exported by one PE image."""
+    """Names exported by one PE image (each distinct name once, in table order)."""
 
     dll_name: str
     names: Tuple[str, ...]
@@ -153,7 +153,10 @@ def parse_pe_exports(data: Buffer, *, check: Optional[Callable[[], None]] = None
             raw = b""
         dll_name = _decode_name(raw) or ""
 
-    names: List[str] = []
+    # A dict keeps the first occurrence of every name: name pointers that alias
+    # one string (or strings with equal text) yield a single str object.
+    names: Dict[str, None] = {}
+    decoded: Dict[int, Optional[str]] = {}
     skipped = 0
     if name_count:
         table_offset = mapper.offset(names_rva, name_count * 4)
@@ -161,14 +164,16 @@ def parse_pe_exports(data: Buffer, *, check: Optional[Callable[[], None]] = None
             if check is not None and index and index % CHECK_EVERY == 0:
                 check()
             entry_rva = reader.u32(table_offset + index * 4)
-            try:
-                raw = reader.cstring(mapper.offset(entry_rva), MAX_NAME_LENGTH)
-            except ParseError:
-                skipped += 1
-                continue
-            name = _decode_name(raw)
+            if entry_rva in decoded:
+                name = decoded[entry_rva]
+            else:
+                try:
+                    name = _decode_name(reader.cstring(mapper.offset(entry_rva), MAX_NAME_LENGTH))
+                except ParseError:
+                    name = None
+                decoded[entry_rva] = name
             if name is None:
                 skipped += 1
                 continue
-            names.append(name)
+            names[name] = None
     return PeExports(dll_name=dll_name, names=tuple(names), skipped=skipped, machine=machine, pe32_plus=pe32_plus)

@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import jsonsafe
 from .annotate import inline_label
-from .errors import ParseError
+from .errors import ParseError, shorten
 from .resolver import Match
 
 __all__ = [
@@ -176,7 +176,7 @@ class ResolvedState:
                 raise ParseError("value entries must be [hex, matches] pairs")
             key, raw_matches = item
             if not isinstance(key, str) or not _HEX_RE.fullmatch(key):
-                raise ParseError(f"invalid value key {key!r}")
+                raise ParseError(f"invalid value key {shorten(key)}")
             if not isinstance(raw_matches, list) or not 0 < len(raw_matches) <= MAX_MATCHES_PER_VALUE:
                 raise ParseError("each value needs 1-16 matches")
             matches: List[Match] = []

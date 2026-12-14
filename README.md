@@ -84,7 +84,7 @@ empty, the resolve, scan and export commands say so and change nothing.
 | `Plugins > HashForge > Resolve API hashes in all functions` | Resolves constants in every function, adds comments, shows a report (UI only). A function whose instructions or IL cannot be read is skipped and counted in the log. |
 | `Plugins > HashForge > Resolve API hashes in current function` | The same for the selected function. |
 | `Plugins > HashForge > Scan data for hash tables` | Scans readable segments for hash tables and comments every entry. Progress is shown as a percentage; cancelling keeps and annotates the tables found so far. |
-| `Plugins > HashForge > Identify hash algorithm...` | Asks for samples such as `LoadLibraryA=0x0726774C, GetProcAddress=0x7802F749` and reports which algorithm, key or rotation explains all of them. |
+| `Plugins > HashForge > Identify hash algorithm...` | Asks for samples such as `LoadLibraryA=0xEC0E4E8E, GetProcAddress=0x7C0DFCAA` and reports which algorithm, key or rotation explains all of them. Algorithms that also hash the module name (`ror13_additive`, Metasploit `block_api`) are not identified, because the samples carry no module. |
 | `Plugins > HashForge > Corpus > Add exports of this binary` | Adds the exported names of the open binary (for example a DLL from the analysed system) to the user corpus. |
 | `Plugins > HashForge > Corpus > Import exports from DLL folder...` | Reads the export tables of every `.dll`, `.exe`, `.sys`, `.drv`, `.ocx`, `.cpl` and `.efi` file in a folder (not recursive) and adds the names to the user corpus. At most 16,384 files are read, in name order; a warning is logged when the folder holds more. |
 | `Plugins > HashForge > Corpus > Export hash database...` | Writes the hash lookup for the enabled algorithms to a `.json.gz` file. |
@@ -246,6 +246,9 @@ log and ignored.
 - Constants are taken from disassembly operands and from Medium Level IL
   constants. Hashes that are computed at run time or read through pointers
   are not found unless they sit in a data table that the scanner sees.
+- **Identify hash algorithm...** does not try `ror13_additive` (Metasploit
+  `block_api`), whose value depends on the module name as well; resolve such
+  constants against a corpus that holds the module's exports instead.
 - More corpus names and more enabled algorithms mean more chances of a
   coincidental match; check results that look out of place. Resolution is
   limited to values of at least `hashforge.minValue`.
@@ -253,7 +256,10 @@ log and ignored.
   algorithms, about 727,000 names with all 22 built-in algorithms). A larger
   user corpus is not hashed, and hash databases that would push the combined
   lookup over this budget are ignored; a warning names the cause in both
-  cases. A hash database holds at most 4,096 algorithms.
+  cases. A hash database holds at most 4,096 algorithms and 64 MiB of JSON,
+  so **Export hash database...** writes about 68,000 names with all 22
+  built-in algorithms; for a larger corpus it reports the size and writes
+  nothing, and enabling fewer algorithms makes the database smaller.
 - Inline rendering covers High Level IL and its language views. Disassembly,
   Low Level IL and Medium Level IL show the comments. Constants that Binary
   Ninja renders as pointers, or whose expression type is a named type (for

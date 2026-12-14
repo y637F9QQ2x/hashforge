@@ -624,3 +624,77 @@ def test_concurrent_tasks_keep_each_others_state_records():
     comments = adapter.load_state(bv).comments
     assert (0x500000, 0x500000) in comments
     assert {(0x500080, None), (0x500084, None), (0x500088, None)} <= comments
+
+
+def test_module_name_prefers_the_project_file_name():
+    class ProjectFile:
+        def __init__(self, name):
+            self.name = name
+
+    staged = "D:\\work\\proj.bnpr\\data\\4f\\4f2a9c0e-11aa-4bbb-8ccc-0123456789ab"
+    bv = bn.BinaryView(b"", filename=staged, original_filename=staged)
+    bv.project_file = ProjectFile("KERNEL32.dll")
+    assert adapter.module_name(bv) == "kernel32.dll"
+    bv.project_file = ProjectFile("ntdll.dll.bndb")
+    assert adapter.module_name(bv) == "ntdll.dll"
+    bv.project_file = None
+    bv.file.project_file = ProjectFile("ws2_32.dll")
+    assert adapter.module_name(bv) == "ws2_32.dll"
+
+    class Broken:
+        @property
+        def name(self):
+            raise RuntimeError("closed project")
+
+    bv.file.project_file = Broken()
+    assert adapter.module_name(bv) == staged.rsplit("\\", 1)[-1]
+
+
+def test_scan_reads_words_in_the_view_byte_order():
+    hashes = [A.ror13(name) for name in ("LoadLibraryA", "GetProcAddress", "VirtualAlloc", "ExitProcess")]
+    bv = bn.BinaryView(struct.pack(">4I", *hashes), start=0x500000, session_id=71)
+    bv.endianness = 1  # Endianness.BigEndian
+    result = adapter.scan_view(bv, resolver(), word_sizes=(4,))
+    assert [(start, hit.count) for start, hit in result.tables] == [(0x500000, 4)]
+    assert adapter.is_big_endian(bv) and not adapter.is_big_endian(bn.BinaryView(b""))
+
+
+def test_scan_warns_when_the_rest_of_the_budget_cannot_hold_a_table(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_SCAN_ENTRIES", 7)
+    table = [A.ror13(name) for name in ("LoadLibraryA", "GetProcAddress", "VirtualAlloc")]
+    words = [table[index % 3] for index in range(5)] + [0] + [table[index % 3] for index in range(10)]
+    bv = bn.BinaryView(struct.pack(f"<{len(words)}I", *words), start=0x500000, session_id=72)
+    result = adapter.scan_view(bv, resolver(), word_sizes=(4,))
+    assert sum(hit.count for _, hit in result.tables) == 5
+    assert any("2 left of the limit of 7 cannot hold a table of 3" in text for text in _warnings())
+
+
+def _many_hits_view(session_id, count):
+    bv = make_view(session_id=session_id)
+    first = bv.add_function(0x401000, "many", [(push(LLA), 0x401000 + 5 * index) for index in range(count)])
+    second = bv.add_function(0x402000, "more", [(push(GPA), 0x402000)])
+    return bv, first, second
+
+
+def test_cancel_while_comments_are_written_stops_the_writing():
+    bv, first, second = _many_hits_view(81, 600)
+    flag = []
+    result = adapter.resolve_functions(
+        bv, [first, second], resolver(), progress=lambda done, total: flag.append(done == total),
+        should_cancel=lambda: bool(flag) and flag[-1],
+    )
+    assert result.cancelled and result.comments == adapter.WRITE_POLL_EVERY - 1
+    assert len(adapter.load_state(bv).comments) == result.comments  # every written comment stays removable
+    assert adapter.clear_annotations(bv) == result.comments
+
+
+def test_cancel_before_the_writing_still_annotates_what_was_collected():
+    bv, first, second = _many_hits_view(82, 600)
+    calls = []
+
+    def cancel_after_first():
+        calls.append(1)
+        return len(calls) > 1
+
+    result = adapter.resolve_functions(bv, [first, second], resolver(), should_cancel=cancel_after_first)
+    assert result.cancelled and result.functions == 1 and result.comments == 600

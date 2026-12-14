@@ -757,3 +757,38 @@ def test_waiting_for_another_build_can_be_cancelled(env):
     # no other build and no database to load: the check is never called
     lookup, _ = env.CORPUS.lookup(config, check=stop)
     assert lookup.lookup("ror13_additive", LLA) == "kernel32.dll!LoadLibraryA"
+
+
+def test_import_folder_stops_reading_once_the_corpus_limits_are_reached(env, tmp_path, monkeypatch):
+    folder = tmp_path / "dlls"
+    folder.mkdir()
+    for name in ("a.dll", "b.dll", "c.dll"):
+        stem = name[0].upper().encode()
+        (folder / name).write_bytes(build_pe([stem + b"One", stem + b"Two", stem + b"Two"]).bytes())
+    monkeypatch.setattr(env, "MAX_LABELS", 3)
+    bn.queue_response("directory", str(folder))
+    task = env.cmd_import_folder(None)
+    assert any("stopped after 2 of 3 file(s)" in m for m in _messages("warn"))
+    assert "HashForge: reading export tables (3/3)" not in task.progress_history
+
+
+def test_inline_setting_takes_effect_on_the_next_command(env):
+    bv, _ = _view(session_id=91)
+    env.adapter.INLINE.enabled = True
+    _set("hashforge.inlineRendering", False)
+    env.cmd_clear(bv)
+    assert env.adapter.INLINE.enabled is False
+    _set("hashforge.inlineRendering", True)
+    env._on_view_ready(bv)
+    assert env.adapter.INLINE.enabled is True
+
+
+def test_corpus_build_polls_cancellation_inside_one_algorithm(env, monkeypatch):
+    _write_user_corpus(env, [("big.dll", [f"Name{index}" for index in range(3000)])])
+    _set("hashforge.algorithms", ["djb2"])
+    bn.BackgroundTaskThread.auto_cancel_after = 2
+    bv, func = _view()
+    task = env.cmd_resolve_all(bv)
+    assert task.outcome is None and func.comments == {}
+    assert task.progress_history == ["HashForge: hashing export names (0/1 algorithms)"] * 2
+    assert env.CORPUS._lookup is None

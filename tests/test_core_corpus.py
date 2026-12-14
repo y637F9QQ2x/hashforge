@@ -890,3 +890,95 @@ def test_fuzz_hashdb_algorithm_and_collision_keys(monkeypatch):
     assert accepted >= 100, accepted
     assert sum("more than 6 algorithms" in reason for reason in reasons) >= 100
     assert sum("collisions for unknown algorithm" in reason for reason in reasons) >= 100
+
+
+def test_build_lookup_polls_check_inside_one_algorithm():
+    names = [f"Name{index}" for index in range(5000)]
+    calls = []
+    lookup = CorpusBuilder([("big.dll", names)], ["djb2"]).build_lookup(check=lambda: calls.append(1))
+    assert len(lookup) == 5000 and len(calls) >= 4
+
+    class Stop(Exception):
+        pass
+
+    def stop():
+        raise Stop()
+
+    progress = []
+    with pytest.raises(Stop):  # aborted inside the first algorithm, before it finished
+        CorpusBuilder([("big.dll", names)], ["djb2"], check=stop).build_lookup(lambda *a: progress.append(a))
+    assert progress == []
+
+
+def test_sort_packed_matches_a_plain_sort_and_polls():
+    rng = random.Random(7)
+    items = [(rng.getrandbits(32) << 64) | (rng.randrange(3) << 32) | rng.randrange(50) for _ in range(150_000)]
+    items += items[:1000]  # duplicates
+    calls = []
+    ordered = C._sort_packed(items, unique=False, check=lambda: calls.append(1))
+    assert ordered == sorted(dict.fromkeys(items), key=lambda item: item >> 32)
+    assert len(calls) >= 4
+    unique = list(dict.fromkeys(items))
+    assert C._sort_packed(unique, unique=True) == sorted(unique)
+    for bad in (-1, (1 << 32) << 64):
+        with pytest.raises(HashForgeError):
+            C._sort_packed([bad], unique=True)
+
+
+def test_merge_does_not_build_a_tuple_per_entry():
+    count = 50_000
+
+    def make(seed):
+        labels = [f"m{seed}.dll!Name{index}" for index in range(count)]
+        entries = [((index * 2654435761 + seed) & 0xFFFFFFFF, index % 2, index) for index in range(count)]
+        return CorpusLookup(["a", "b"], labels, entries)
+
+    first, second = make(1), make(2)
+    tracemalloc.start()
+    try:
+        merged = CorpusLookup.merge([first, second, first])
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(merged) == 2 * count
+    assert peak / len(merged) < 250  # about 165 bytes per entry; a tuple per entry took about 360
+    assert merged.lookup("a", 1) == "m1.dll!Name0" and merged.lookup("a", 2) == "m2.dll!Name0"
+
+
+def test_repeated_collision_labels_cost_no_memory():
+    collisions = {"a": {"00000001": ["x.dll!A"] * 200_000}}
+    tracemalloc.start()
+    try:
+        lookup = CorpusLookup.from_mapping({"a": {"00000001": "x.dll!A"}}, collisions)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(lookup) == 1 and lookup.lookup_all("a", 1) == ["x.dll!A"]
+    assert peak < 4 * 1024 * 1024  # a tuple per repeated label took about 23 MiB
+
+
+def test_export_refuses_an_oversized_database_before_serialising(monkeypatch):
+    lookup = CorpusBuilder([("kernel32.dll", [f"Function{index}" for index in range(200)])], ["ror13", "djb2"]).build_lookup()
+    text = json.dumps(lookup.to_mapping()[0], separators=(",", ":"))
+    assert lookup._minimum_json_size() <= len(text)
+    monkeypatch.setattr(C, "MAX_DECOMPRESSED_BYTES", 1000)
+
+    def no_dumps(*args, **kwargs):
+        raise AssertionError("serialised although the size bound already exceeds the limit")
+
+    monkeypatch.setattr(C.json, "dumps", no_dumps)
+    with pytest.raises(CorpusError, match="enable fewer algorithms"):
+        lookup.to_bytes()
+
+
+def test_error_messages_shorten_untrusted_text():
+    huge = "k" * 1_000_000
+    with pytest.raises(CorpusError) as info:
+        CorpusLookup.from_mapping({"a": {huge: "x.dll!A"}})
+    assert len(str(info.value)) < 200 and "1000000 characters" in str(info.value)
+    with pytest.raises(CorpusError) as info:
+        C.decode_exports(_gz({"format": "hashforge-exports", "version": 1, "modules": {"M" * 100_000: []}}))
+    assert len(str(info.value)) < 200
+    with pytest.raises(CorpusError) as info:
+        CorpusLookup.from_mapping({"a" * 70_000: {}})
+    assert len(str(info.value)) < 200
