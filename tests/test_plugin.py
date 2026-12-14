@@ -650,3 +650,110 @@ def test_registered_actions_run_through_the_menu_wrappers(env):
     assert per_function.kind == "function" and per_function.is_valid(bv, func)
     per_function.action(bv, func)
     assert func.get_comment_at(0x401005)
+
+
+# --------------------------------------------------------------------------- corpus build budget and cancellation
+
+def _extra_database(tmp_path, mapping):
+    path = tmp_path / "extra.json.gz"
+    path.write_bytes(CorpusLookup.from_mapping(mapping).to_bytes())
+    return path
+
+
+def test_user_corpus_over_the_build_budget_is_reported_not_raised(env, tmp_path, monkeypatch):
+    extra = _extra_database(tmp_path, {"ror13_additive": {f"{LLA:08x}": "kernel32.dll!LoadLibraryA"}})
+    _set("hashforge.extraDatabases", [str(extra)])
+    monkeypatch.setattr(C, "MAX_BUILD_ENTRIES", 1)  # the user corpus needs 4 names x 2 algorithms
+    bv, func = _view()
+    task = env.cmd_resolve_all(bv)
+    assert task.error is None and task.outcome.comments == 1
+    assert func.get_comment_at(0x401000).startswith(f"{MARKER} 0x0726774c = kernel32.dll!LoadLibraryA")
+    assert func.get_comment_at(0x401005) == ""  # GetProcAddress is only in the user corpus
+    assert any(
+        m.startswith("user corpus not hashed: 4 export names x 2 algorithms = 8 hash entries, more than 1")
+        for m in _messages("warn")
+    )
+    assert _messages("error") == []
+
+
+def test_extra_databases_over_the_merge_budget_are_reported(env, tmp_path, monkeypatch):
+    _set("hashforge.extraDatabases", [str(_extra_database(tmp_path, {"custom_db": {"11223344": "x.dll!Magic"}}))])
+    monkeypatch.setattr(C, "MAX_BUILD_ENTRIES", 8)  # the user corpus alone fills the budget
+    lookup, warnings = env.CORPUS.lookup(env.read_config())
+    assert warnings == ["hash databases ignored: the merged lookup would hold 9 hash entries, more than 8"]
+    assert lookup.lookup("ror13_additive", LLA) == "kernel32.dll!LoadLibraryA"
+    assert lookup.lookup("custom_db", 0x11223344) is None
+
+
+@pytest.mark.parametrize("cancel_at", [3, 4, 5])
+def test_cancel_while_loading_hash_databases_caches_nothing(env, tmp_path, cancel_at):
+    # progress lines: two hashed algorithms, then one per check: before the file is read, before
+    # it is parsed and at its first entry
+    _set("hashforge.extraDatabases", [str(_extra_database(tmp_path, {"custom_db": {"11223344": "x.dll!Magic"}}))])
+    bn.BackgroundTaskThread.auto_cancel_after = cancel_at
+    bv, func = _view()
+    task = env.cmd_resolve_all(bv)
+    assert task.error is None and task.outcome is None and func.comments == {}
+    assert task.progress_history[-1] == "HashForge: loading hash databases"
+    assert len(task.progress_history) == cancel_at
+    assert "resolve API hashes: cancelled" in _messages("info")
+    assert env.CORPUS._lookup is None  # the cancelled build was not cached
+    bn.BackgroundTaskThread.auto_cancel_after = None
+    lookup, warnings = env.CORPUS.lookup(env.read_config())  # the next lookup builds again
+    assert warnings == [] and lookup.lookup("custom_db", 0x11223344) == "x.dll!Magic"
+    assert env.CORPUS._lookup is lookup
+
+
+def test_concurrent_corpus_misses_build_once(env, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    waiting = threading.Event()
+    builds = []
+
+    class CountingSlowBuilder(CorpusBuilder):
+        def build_lookup(self, on_progress=None):
+            builds.append(self)
+            entered.set()
+            assert release.wait(30)
+            return super().build_lookup(on_progress)
+
+    monkeypatch.setattr(env, "CorpusBuilder", CountingSlowBuilder)
+    config = env.read_config()
+    results = {}
+    first = threading.Thread(target=lambda: results.__setitem__("first", env.CORPUS.lookup(config)))
+    second = threading.Thread(
+        target=lambda: results.__setitem__("second", env.CORPUS.lookup(config, check=waiting.set))
+    )
+    first.start()
+    try:
+        assert entered.wait(30)
+        second.start()
+        assert waiting.wait(30)  # the second caller polls its check while it waits for the running build
+    finally:
+        release.set()
+        first.join(30)
+        if second.ident is not None:
+            second.join(30)
+    assert len(builds) == 1
+    assert results["first"][0] is results["second"][0]
+    assert results["second"][1] == []
+    assert results["first"][0].lookup("ror13_additive", LLA) == "kernel32.dll!LoadLibraryA"
+
+
+def test_waiting_for_another_build_can_be_cancelled(env):
+    class Stop(Exception):
+        pass
+
+    def stop():
+        raise Stop()
+
+    config = env.read_config()
+    assert env.CORPUS._build_lock.acquire(timeout=5)  # as if another command were building
+    try:
+        with pytest.raises(Stop):
+            env.CORPUS.lookup(config, check=stop)
+    finally:
+        env.CORPUS._build_lock.release()
+    # no other build and no database to load: the check is never called
+    lookup, _ = env.CORPUS.lookup(config, check=stop)
+    assert lookup.lookup("ror13_additive", LLA) == "kernel32.dll!LoadLibraryA"

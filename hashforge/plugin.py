@@ -22,7 +22,7 @@ from .core.algorithms import BUILTIN_ALGORITHMS, MASK32, Algorithm, algorithm_na
 from .core.annotate import identify_report, resolution_report, table_report
 from .core.config import parse_custom_algorithms, parse_pairs, parse_xor_key, select_algorithms
 from .core.corpus import CorpusBuilder, CorpusLookup, ModuleExports, decode_exports, encode_exports, merge_exports
-from .core.errors import ParseError
+from .core.errors import CorpusError, ParseError
 from .core.pe_exports import parse_pe_exports
 from .core.resolver import DEFAULT_MIN_VALUE, Resolver
 from .core.solver import identify
@@ -238,13 +238,19 @@ def save_user_corpus(path: str, modules: Sequence[ModuleExports]) -> None:
 class CorpusManager:
     """Builds the hash lookup for a configuration and caches it until inputs change.
 
-    The lock guards only the cache: files are read and names hashed outside it,
-    so a slow or blocked read never holds up other commands.  Two concurrent
-    misses may both build; the result is the same.
+    The cache lock guards only the cache: files are read and names hashed
+    outside it, so a slow or blocked read never holds up :meth:`invalidate`.
+    A separate build lock lets one build run at a time; a caller that misses
+    the cache while another build runs waits for it (polling ``check`` so the
+    wait can be cancelled) and then uses its result when the inputs match.
     """
+
+    #: Seconds between two ``check()`` calls while waiting for another build.
+    WAIT_POLL_SECONDS = 0.1
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._build_lock = threading.Lock()
         self._key: Optional[tuple] = None
         self._lookup: Optional[CorpusLookup] = None
         self._generation = 0
@@ -255,7 +261,26 @@ class CorpusManager:
             self._lookup = None
             self._generation += 1
 
-    def lookup(self, config: Config, on_progress: Optional[Callable[[int, int], None]] = None) -> Tuple[CorpusLookup, List[str]]:
+    def _acquire_build_lock(self, check: Optional[Callable[[], None]]) -> None:
+        if check is None:
+            self._build_lock.acquire()
+            return
+        while not self._build_lock.acquire(timeout=self.WAIT_POLL_SECONDS):
+            check()
+
+    def lookup(
+        self,
+        config: Config,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+        *,
+        check: Optional[Callable[[], None]] = None,
+    ) -> Tuple[CorpusLookup, List[str]]:
+        """The cached or freshly built lookup for ``config`` and the warnings of a fresh build.
+
+        ``on_progress(done, total)`` is called after each hashed algorithm and
+        ``check()`` while hash databases are loaded or another build is awaited;
+        either may raise to abort, and an aborted or failed build is not cached.
+        """
         user_path = user_corpus_path()
         key = (
             config.corpus_key(),
@@ -265,17 +290,27 @@ class CorpusManager:
         with self._lock:
             if self._lookup is not None and key == self._key:
                 return self._lookup, []
-            generation = self._generation
-        lookup, warnings = self._build(config, user_path, on_progress)
-        with self._lock:
-            if generation == self._generation:  # not invalidated while building
-                self._key = key
-                self._lookup = lookup
+        self._acquire_build_lock(check)
+        try:
+            with self._lock:
+                if self._lookup is not None and key == self._key:  # built while this caller waited
+                    return self._lookup, []
+                generation = self._generation
+            lookup, warnings = self._build(config, user_path, on_progress, check)
+            with self._lock:
+                if generation == self._generation:  # not invalidated while building
+                    self._key = key
+                    self._lookup = lookup
+        finally:
+            self._build_lock.release()
         return lookup, warnings
 
     @staticmethod
     def _build(
-        config: Config, user_path: Optional[str], on_progress: Optional[Callable[[int, int], None]]
+        config: Config,
+        user_path: Optional[str],
+        on_progress: Optional[Callable[[int, int], None]],
+        check: Optional[Callable[[], None]] = None,
     ) -> Tuple[CorpusLookup, List[str]]:
         warnings: List[str] = []
         modules: List[ModuleExports] = []
@@ -284,21 +319,30 @@ class CorpusManager:
         except (ParseError, OSError) as exc:
             warnings.append(f"user corpus ignored: {exc}")
         builder = CorpusBuilder(merge_exports(modules), config.algorithms)
-        lookup = builder.build_lookup(on_progress)
+        try:
+            lookup = builder.build_lookup(on_progress)
+        except CorpusError as exc:  # over the build budget: say why instead of failing the command
+            warnings.append(f"user corpus not hashed: {exc}")
+            lookup = CorpusLookup.empty()
         warnings.extend(
             f"{name}: {count} name(s) could not be hashed" for name, count in builder.hash_errors.items()
         )
         extras: List[CorpusLookup] = []
         for path in config.extra_databases:
+            if check is not None:
+                check()
             try:
-                extras.append(CorpusLookup.from_bytes(read_capped(path, MAX_DATABASE_BYTES)))
+                extras.append(CorpusLookup.from_bytes(read_capped(path, MAX_DATABASE_BYTES), check=check))
             except (ParseError, OSError) as exc:
                 warnings.append(f"hash database {path} ignored: {exc}")
         if extras:
             # A database exported elsewhere may hold built-in algorithms that
             # hashforge.algorithms disables here; those stay disabled.
             disabled = set(BUILTIN_ALGORITHMS) - set(config.builtin)
-            lookup = CorpusLookup.merge([lookup, *extras], exclude=disabled)
+            try:
+                lookup = CorpusLookup.merge([lookup, *extras], exclude=disabled, check=check)
+            except CorpusError as exc:
+                warnings.append(f"hash databases ignored: {exc}")
         return lookup, warnings
 
 
@@ -384,11 +428,18 @@ EMPTY_CORPUS_MESSAGE = (
 )
 
 
+def _corpus_lookup(task: HashForgeTask, config: Config) -> Tuple[CorpusLookup, List[str]]:
+    """``CORPUS.lookup`` with progress text and cancellation polling for ``task``."""
+    return CORPUS.lookup(
+        config,
+        lambda done, total: task.check(f"hashing export names ({done}/{total} algorithms)"),
+        check=lambda: task.check("loading hash databases"),
+    )
+
+
 def _resolver(task: HashForgeTask, config: Config) -> Optional[Resolver]:
     """The resolver for ``config``, or None (after reporting it) when the hash lookup is empty."""
-    lookup, warnings = CORPUS.lookup(
-        config, lambda done, total: task.check(f"hashing export names ({done}/{total} algorithms)")
-    )
+    lookup, warnings = _corpus_lookup(task, config)
     for warning in (*config.warnings, *warnings):
         adapter.log("warn", warning)
     if not len(lookup):
@@ -632,9 +683,7 @@ def cmd_export_database(bv: Any) -> Optional[HashForgeTask]:
 
     def work(task: HashForgeTask) -> int:
         config = read_config()
-        lookup, warnings = CORPUS.lookup(
-            config, lambda done, total: task.check(f"hashing export names ({done}/{total} algorithms)")
-        )
+        lookup, warnings = _corpus_lookup(task, config)
         for warning in (*config.warnings, *warnings):
             adapter.log("warn", warning)
         if not len(lookup):

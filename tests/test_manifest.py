@@ -106,7 +106,7 @@ def test_version(manifest):
     from hashforge import __version__
 
     version = manifest["version"]
-    assert version == "1.0.2" == __version__
+    assert version == "1.0.3" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 

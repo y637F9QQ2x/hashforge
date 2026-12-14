@@ -249,6 +249,11 @@ log and ignored.
 - More corpus names and more enabled algorithms mean more chances of a
   coincidental match; check results that look out of place. Resolution is
   limited to values of at least `hashforge.minValue`.
+- The hash lookup holds at most 16,000,000 entries (export names x enabled
+  algorithms, about 727,000 names with all 22 built-in algorithms). A larger
+  user corpus is not hashed, and hash databases that would push the combined
+  lookup over this budget are ignored; a warning names the cause in both
+  cases. A hash database holds at most 4,096 algorithms.
 - Inline rendering covers High Level IL and its language views. Disassembly,
   Low Level IL and Medium Level IL show the comments. Constants that Binary
   Ninja renders as pointers, or whose expression type is a named type (for

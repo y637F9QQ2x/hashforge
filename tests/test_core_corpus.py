@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import random
+import time
+import tracemalloc
+import zlib
 
 import pytest
 
@@ -579,3 +583,310 @@ def test_fuzz_exports_decoder_only_raises_corpus_error():
         for module, names in decoded:
             assert C.normalize_module_name(module) == module
             assert all(C.is_valid_export_name(name) for name in names)
+
+
+# --------------------------------------------------------------------------- algorithm count and load cost
+
+def _algorithm_names(count: int):
+    """``count`` distinct valid algorithm names of one to four characters (base 36)."""
+    digits = "abcdefghijklmnopqrstuvwxyz0123456789"
+    names = []
+    for index in range(count):
+        name = ""
+        while True:
+            name = digits[index % 36] + name
+            index //= 36
+            if not index:
+                break
+        names.append(name)
+    return names
+
+
+def test_from_mapping_algorithm_cap(monkeypatch):
+    monkeypatch.setattr(C, "MAX_ALGORITHMS", 2)
+    assert CorpusLookup.from_mapping({"a": {}, "b": {}}).algorithms == ("a", "b")
+    with pytest.raises(CorpusError, match="algorithms"):
+        CorpusLookup.from_mapping({"a": {}, "b": {}, "c": {}})
+    # a collisions object naming more algorithms than allowed is refused before it is read
+    with pytest.raises(CorpusError, match="more than 2 algorithms"):
+        CorpusLookup.from_mapping({"a": {}}, {"a": {}, "b": {}, "c": {}})
+
+
+def test_from_bytes_rejects_too_many_algorithms():
+    tables = {name: {} for name in _algorithm_names(C.MAX_ALGORITHMS + 1)}
+    assert len(tables) == C.MAX_ALGORITHMS + 1
+    with pytest.raises(CorpusError, match="more than"):
+        CorpusLookup.from_bytes(_hashdb(tables))
+    with pytest.raises(CorpusError, match="more than"):
+        CorpusLookup.from_bytes(_hashdb(tables, order=list(tables)))
+    del tables[next(iter(tables))]
+    assert len(CorpusLookup.from_bytes(_hashdb(tables, order=list(tables))).algorithms) == C.MAX_ALGORITHMS
+
+
+def test_to_bytes_refuses_too_many_algorithms(monkeypatch):
+    lookup = CorpusLookup(("a", "b"), (), ())
+    blob = lookup.to_bytes()
+    monkeypatch.setattr(C, "MAX_ALGORITHMS", 1)
+    with pytest.raises(CorpusError, match="algorithms"):
+        lookup.to_bytes()
+    monkeypatch.setattr(C, "MAX_ALGORITHMS", 2)
+    assert lookup.to_bytes() == blob
+
+
+def test_collisions_resolve_algorithm_ids_out_of_order():
+    lookup = CorpusLookup.from_mapping(
+        {"a": {"01": "x!a"}, "b": {"01": "x!b"}},
+        {"b": {"01": ["y!b"]}, "a": {"01": ["y!a"]}},
+    )
+    assert lookup.lookup_all("a", 1) == ["x!a", "y!a"]
+    assert lookup.lookup_all("b", 1) == ["x!b", "y!b"]
+
+
+def test_hashdb_many_algorithms_loads_in_linear_time(monkeypatch):
+    # Empty tables add no entries and no labels, so only the number of algorithms bounded this
+    # load.  Finding each collisions key with list.index made it quadratic (more than a minute of
+    # CPU for this input); a name -> id map takes well under a second.  The generous bound only
+    # catches that algorithmic regression, and it is CPU time, so the machine's load does not matter.
+    monkeypatch.setattr(C, "MAX_ALGORITHMS", 1 << 20)
+    tables = {name: {} for name in _algorithm_names(150_000)}
+    blob = _hashdb(tables, tables)
+    start = time.process_time()
+    lookup = CorpusLookup.from_bytes(blob)
+    elapsed = time.process_time() - start
+    assert len(lookup.algorithms) == 150_000 and len(lookup) == 0
+    assert elapsed < 30, elapsed
+
+
+def test_from_bytes_check_can_abort():
+    count = 3 * 65536 + 10
+    blob = _hashdb({"x": {f"{value:x}": "a.dll!b" for value in range(count)}})
+    calls = []
+    assert len(CorpusLookup.from_bytes(blob, check=lambda: calls.append(1))) == count
+    assert len(calls) >= 1 + count // 65536  # before parsing and every 65,536 entries
+
+    class Stop(Exception):
+        pass
+
+    def stop_on_third_call():
+        calls.append(1)
+        if len(calls) == 3:
+            raise Stop()
+
+    calls.clear()
+    result = []
+    with pytest.raises(Stop):
+        result.append(CorpusLookup.from_bytes(blob, check=stop_on_third_call))
+    assert len(calls) == 3 and result == []
+
+
+def test_merge_entry_budget_and_check(monkeypatch):
+    first = CorpusBuilder(MODULES, ["ror13"]).build_lookup()
+    second = CorpusBuilder(MODULES, ["djb2", "crc32"]).build_lookup()
+    total = len(first) + len(second)
+    without_crc = len(first) + len(second) // 2
+    expected = list(CorpusLookup.merge([first, second], exclude={"crc32"}).iter_entries())
+    monkeypatch.setattr(C, "MAX_BUILD_ENTRIES", total)
+    assert len(CorpusLookup.merge([first, second])) == total
+    monkeypatch.setattr(C, "MAX_BUILD_ENTRIES", total - 1)
+    with pytest.raises(CorpusError, match="hash entries"):
+        CorpusLookup.merge(iter([first, second]))
+    # entries of left-out algorithms do not count, and the inputs are read only once
+    monkeypatch.setattr(C, "MAX_BUILD_ENTRIES", without_crc)
+    calls = []
+    merged = CorpusLookup.merge(iter([first, second]), exclude={"crc32"}, check=lambda: calls.append(1))
+    assert list(merged.iter_entries()) == expected and calls
+    monkeypatch.setattr(C, "MAX_BUILD_ENTRIES", without_crc - 1)
+    with pytest.raises(CorpusError, match="hash entries"):
+        CorpusLookup.merge([first, second], exclude={"crc32"})
+
+    class Stop(Exception):
+        pass
+
+    def stop():
+        raise Stop()
+
+    monkeypatch.setattr(C, "MAX_BUILD_ENTRIES", total)
+    with pytest.raises(Stop):
+        CorpusLookup.merge([first, second], check=stop)
+
+
+# --------------------------------------------------------------------------- build budget and packed build
+
+def test_build_refuses_more_entries_than_the_budget(monkeypatch):
+    hashed = []
+
+    def recording(data: bytes) -> int:
+        hashed.append(data)
+        return zlib.crc32(data)
+
+    builder = CorpusBuilder(MODULES, [A.make_algorithm("recording", recording), A.get_algorithm("djb2")])
+    planned = len(builder.labels) * 2
+    progress = []
+    monkeypatch.setattr(C, "MAX_BUILD_ENTRIES", planned - 1)
+    with pytest.raises(CorpusError, match="hash entries"):
+        builder.build_lookup(lambda done, total: progress.append(done))
+    assert hashed == [] and progress == []  # refused before any name was hashed
+    monkeypatch.setattr(C, "MAX_BUILD_ENTRIES", planned)
+    lookup = builder.build_lookup(lambda done, total: progress.append(done))
+    assert len(lookup) == planned and progress == [1, 2] and len(hashed) == len(builder.labels)
+
+
+def _legacy_build_lookup(builder: CorpusBuilder, algorithms):
+    """The lookup the way the builder made it before it packed entries itself.
+
+    Every ``(hash, algorithm_index, label_index)`` triple goes through the public
+    constructor, which keeps colliding labels in the order the triples list them.
+    """
+    labels = list(builder.labels)
+    entries = []
+    errors = {}
+    for algorithm_id, algorithm in enumerate(algorithms):
+        hash_name = None if algorithm.uses_module else algorithm.name_hasher()
+        for label_id, label in enumerate(labels):
+            module, export = C.split_label(label)
+            try:
+                value = algorithm.hash(export, module) if hash_name is None else hash_name(export)
+            except HashForgeError:
+                errors[algorithm.name] = errors.get(algorithm.name, 0) + 1
+                continue
+            entries.append((value, algorithm_id, label_id))
+    return CorpusLookup(builder.algorithms, labels, entries), errors
+
+
+def _assert_same_lookup(fast: CorpusLookup, legacy: CorpusLookup):
+    assert fast.algorithms == legacy.algorithms
+    assert list(fast.iter_entries()) == list(legacy.iter_entries())  # same order, colliding labels included
+    for value, algorithm in {(value, algorithm) for value, algorithm, _ in legacy.iter_entries()}:
+        assert fast.lookup_all(algorithm, value) == legacy.lookup_all(algorithm, value)
+
+
+def test_build_lookup_matches_the_legacy_constructor():
+    algorithms = [
+        A.get_algorithm("ror13"),
+        A.get_algorithm("ror13_additive"),  # depends on the module name
+        A.make_algorithm("strict", compile_program("h = h + c;", max_steps=24).hash),  # refuses long names
+        A.make_algorithm("same", lambda data: 0x1234),  # every name collides
+        A.get_algorithm("djb2"),
+        A.get_algorithm("crc32_wide"),
+    ]
+    builder = CorpusBuilder(MODULES + _forwarded_exports(), algorithms)
+    fast = builder.build_lookup()
+    legacy, errors = _legacy_build_lookup(builder, algorithms)
+    assert builder.hash_errors == errors and errors["strict"] > 0
+    _assert_same_lookup(fast, legacy)
+    assert fast.lookup_all("ror13", A.ror13(b"LoadLibraryA")) == [
+        "kernel32.dll!LoadLibraryA",
+        "kernelbase.dll!LoadLibraryA",
+    ]
+    assert fast.lookup("same", 0x1234) == builder.labels[0]
+
+
+def _random_algorithm(rng: random.Random, index: int) -> A.Algorithm:
+    seed = rng.randrange(1 << 32)
+    buckets = rng.choice((1, 2, 3, 7, 1 << 32))  # few buckets force collisions
+    refuse = rng.choice((None, 2, 3, 5))  # refuse some names, as a program over its step limit does
+
+    def value(data: bytes) -> int:
+        digest = zlib.crc32(data, seed)
+        if refuse is not None and digest % refuse == 0:
+            raise HashForgeError("refused")
+        return (digest ^ seed) % buckets
+
+    if rng.random() < 0.3:
+        return A.Algorithm(name=f"mod{index}", description="test", module_func=lambda name, module: value(name + module.encode()))
+    return A.make_algorithm(f"name{index}", value)
+
+
+def test_fuzz_build_lookup_matches_the_legacy_constructor():
+    rng = random.Random(0xB17D)
+    for _ in range(2000):
+        pool = [f"Name{index}" for index in range(rng.randrange(1, 10))]
+        modules = [
+            (f"m{index}.dll", rng.sample(pool, rng.randrange(len(pool) + 1)))
+            for index in range(rng.randrange(1, 4))
+        ]
+        algorithms = [_random_algorithm(rng, index) for index in range(rng.randrange(1, 4))]
+        builder = CorpusBuilder(modules, algorithms)
+        fast = builder.build_lookup()
+        legacy, errors = _legacy_build_lookup(builder, algorithms)
+        assert builder.hash_errors == errors
+        _assert_same_lookup(fast, legacy)
+
+
+def test_packed_construction_checks_the_hash_range():
+    assert CorpusLookup._from_sorted_packed(("a",), ["x"], [5 << 64]).lookup("a", 5) == "x"
+    assert len(CorpusLookup._from_sorted_packed((), (), [])) == 0
+    for bad in ([-1], [(1 << 32) << 64]):
+        with pytest.raises(HashForgeError, match="out of range"):
+            CorpusLookup._from_sorted_packed(("a",), ["x"], bad)
+    with pytest.raises(HashForgeError, match="duplicate"):
+        CorpusLookup._from_sorted_packed(("a", "a"), ["x"], [])
+
+
+@pytest.mark.skipif(os.environ.get("HASHFORGE_PERF") != "1", reason="memory measurement; set HASHFORGE_PERF=1")
+def test_build_lookup_peak_memory_per_entry():
+    # One tuple per entry cost about 290 bytes at the peak; one packed int about 70.
+    modules = [(f"m{index % 50}.dll", [f"Export{index:06d}"]) for index in range(20_000)]
+    builder = CorpusBuilder(modules)
+    tracemalloc.start()
+    try:
+        lookup = builder.build_lookup()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(lookup) == 20_000 * len(A.algorithm_names())
+    assert peak / len(lookup) < 100, peak / len(lookup)
+
+
+def test_fuzz_hashdb_algorithm_and_collision_keys(monkeypatch):
+    """Inflated, duplicated and unknown algorithm and collision keys only ever raise CorpusError."""
+    monkeypatch.setattr(C, "MAX_ALGORITHMS", 6)
+    rng = random.Random(0xA16)
+    valid_names = ["ror13", "djb2", "x", "y.z"] + [f"n{index}" for index in range(12)]
+    invalid_names = ["bad name", "a" * 65, "", "q\n"]
+
+    def pick(valid, invalid):
+        return rng.choice(invalid if rng.random() < 0.04 else valid)
+
+    def key() -> str:
+        return pick(valid_names, invalid_names)
+
+    def table(collision: bool) -> str:
+        if rng.random() < 0.02:
+            return rng.choice(["[]", "5", "null"])
+        items = []
+        for _ in range(rng.randrange(4)):
+            hex_key = pick(["01", "ff", "ec0e4e8e", "7"], ["123456789", "zz", ""])
+            if collision:
+                value = pick([["a.dll!b"], ["c!d", "e!f"], []], ["a!b", [5]])
+            else:
+                value = pick(["a.dll!b", "c!d"], ["", 5, ["x"]])
+            items.append(f"{json.dumps(hex_key)}:{json.dumps(value)}")
+        return "{" + ",".join(items) + "}"
+
+    def members(count: int, collision: bool) -> str:
+        # written by hand so that one key can appear more than once
+        return "{" + ",".join(f"{json.dumps(key())}:{table(collision)}" for _ in range(count)) + "}"
+
+    accepted = 0
+    reasons = []
+    for _ in range(2500):
+        parts = ['"format":"hashforge-hashdb"', '"version":1', f'"algorithms":{members(rng.randrange(10), False)}']
+        if rng.random() < 0.6:
+            parts.append(f'"collisions":{members(rng.randrange(10), True)}')
+        if rng.random() < 0.2:
+            parts.append('"order":' + json.dumps([key() for _ in range(rng.randrange(10))]))
+        blob = gzip.compress(("{" + ",".join(parts) + "}").encode(), mtime=0)
+        try:
+            lookup = CorpusLookup.from_bytes(blob)
+        except CorpusError as exc:
+            reasons.append(str(exc))
+            continue
+        accepted += 1
+        assert len(lookup.algorithms) <= 6 and len(set(lookup.algorithms)) == len(lookup.algorithms)
+        for value, algorithm, label in lookup.iter_entries():
+            assert label in lookup.lookup_all(algorithm, value)
+    # every path is exercised: accepted documents, the algorithm cap and unknown collision keys
+    assert accepted >= 100, accepted
+    assert sum("more than 6 algorithms" in reason for reason in reasons) >= 100
+    assert sum("collisions for unknown algorithm" in reason for reason in reasons) >= 100
