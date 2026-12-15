@@ -170,8 +170,10 @@ def test_pytest_configuration():
 
 def test_ci_matrix():
     text = _read_bytes(".github", "workflows", "ci.yml").decode("utf-8")
-    for os_name in ("ubuntu-latest", "windows-latest", "macos-latest"):
+    assert "os: [ubuntu-latest, windows-latest]" in text
+    for os_name in ("ubuntu-latest", "windows-latest"):
         assert os_name in text, os_name
+    assert "macos" not in text
     for version in ("3.10", "3.11", "3.12", "3.13"):
         assert f'"{version}"' in text, version
     assert "python -m coverage run -m pytest tests/ -v" in text and "python -m coverage report" in text
