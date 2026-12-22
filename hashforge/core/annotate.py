@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 from .corpus import split_label
-from .resolver import Match, Resolver
+from .resolver import Match, Resolver, total_labels, total_matches
 from .scanner import TableHit
 from .solver import Identification
 
@@ -80,8 +80,9 @@ def comment_line(value: int, matches: Sequence[Match], xor_key: int = 0) -> str:
         raise ValueError("comment_line needs at least one match")
     shown = list(matches[:MAX_COMMENT_MATCHES])
     text = _prefix(value) + "= " + " | ".join(f"{match.label} ({match.algorithm})" for match in shown)
-    if len(matches) > len(shown):
-        text += f" (+{len(matches) - len(shown)} more)"
+    total = total_matches(matches)  # counts the matches the resolver's cap left out
+    if total > len(shown):
+        text += f" (+{total - len(shown)} more)"
     if xor_key:
         text += f" [xor 0x{xor_key:08x}]"
     return text
@@ -131,7 +132,7 @@ def inline_label(matches: Sequence[Match]) -> str:
     if module.endswith(".dll"):
         module = module[:-4]
     text = f"{module}!{export}" if module else export
-    distinct = len({match.label for match in matches})
+    distinct = total_labels(matches)
     if distinct > 1:
         text += f" (+{distinct - 1})"
     return _sanitize_inline(text)
@@ -155,7 +156,8 @@ def resolution_report(title: str, rows: Sequence[ResolvedRef]) -> str:
         lines += ["| Address | Function | Value | Name | Algorithm |", "|---|---|---|---|---|"]
         for row in rows[:MAX_REPORT_ROWS]:
             first = row.matches[0]
-            extra = f" (+{len(row.matches) - 1})" if len(row.matches) > 1 else ""
+            total = total_matches(row.matches)
+            extra = f" (+{total - 1})" if total > 1 else ""
             lines.append(
                 f"| 0x{row.ref.address:x} | {_cell(row.ref.function_name)} | 0x{row.ref.value:08x} | "
                 f"{_cell(first.label)}{extra} | {_cell(first.algorithm)} |"
@@ -165,9 +167,13 @@ def resolution_report(title: str, rows: Sequence[ResolvedRef]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def table_report(title: str, hits: Sequence[Tuple[int, TableHit]]) -> str:
-    """Markdown table of hash tables; ``hits`` pairs each hit with its base address."""
-    lines = [f"# {_cell(title)}", "", f"{len(hits)} table(s) found.", ""]
+def table_report(title: str, hits: Sequence[Tuple[int, TableHit]], truncated: bool = False) -> str:
+    """Markdown table of hash tables; ``hits`` pairs each hit with its base address.
+
+    ``truncated`` says the scan stopped at a limit, so the count is a lower bound.
+    """
+    found = f"at least {len(hits)} table(s) found (the scan stopped at a limit)." if truncated else f"{len(hits)} table(s) found."
+    lines = [f"# {_cell(title)}", "", found, ""]
     if hits:
         lines += ["| Address | Entries | Word | Algorithms | First names |", "|---|---|---|---|---|"]
         for base, hit in hits[:MAX_REPORT_ROWS]:

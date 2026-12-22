@@ -227,3 +227,17 @@ def test_shorten_keeps_short_values_and_cuts_long_ones():
     assert shorten("abc") == "'abc'" and shorten(12) == "12"
     assert shorten("y" * 61) == repr("y" * 60) + "... (61 characters)"
     assert shorten(list(range(100))).endswith("characters)") and len(shorten(list(range(100)))) < 90
+
+
+def test_record_keeps_the_counts_of_capped_matches():
+    from hashforge.core.resolver import Matches
+
+    capped = Matches([Match("a", f"m.dll!f{i}") for i in range(3)], total=40, labels=30)
+    state = ResolvedState()
+    assert state.record(0x12345678, capped)
+    assert state.inline_labels()[0x12345678] == "m!f0 (+29)"
+    # a plain tuple with the same matches does not drop the counts already stored
+    assert state.record(0x12345678, tuple(capped))
+    assert state.inline_labels()[0x12345678] == "m!f0 (+29)"
+    # the saved text is unchanged by the counts
+    assert ResolvedState.from_json(state.to_json()).values[0x12345678] == tuple(capped)

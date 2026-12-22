@@ -263,6 +263,15 @@ def _warn_state_full(values: int, comments: int) -> None:
         log("warn", f"HashForge state is full; {values} resolved value(s) get no inline label")
 
 
+def _warn_capped(values: int, max_matches: int) -> None:
+    if values:
+        log(
+            "warn",
+            f"{values} constant(s) have more than {max_matches} matches; only the first {max_matches} are stored "
+            f"(comments still count the others)",
+        )
+
+
 # ---------------------------------------------------------------------------
 # resolution
 # ---------------------------------------------------------------------------
@@ -322,6 +331,8 @@ def resolve_functions(
             result.resolved.extend(resolved)
     if progress is not None:
         progress(result.functions + result.skipped, total)
+    _warn_capped(len({item.ref.value for item in result.resolved if getattr(item.matches, "capped", False)}),
+                 resolver.max_matches)
     if not per_function:
         return result
 
@@ -413,6 +424,8 @@ class ScanResult:
     tables: List[Tuple[int, TableHit]] = field(default_factory=list)
     comments: int = 0
     cancelled: bool = False
+    #: a scan stopped at a table or entry cap, so later tables may be missing
+    truncated: bool = False
 
 
 def scan_view(
@@ -461,6 +474,14 @@ def scan_view(
             for hit in hits:
                 result.tables.append((start, hit))
                 used += hit.count
+            if hits.stop_reason in ("max_hits", "max_entries"):
+                result.truncated = True
+            if hits.stop_reason == "max_hits":
+                log(
+                    "warn",
+                    f"stopped at the limit of {len(hits)} {word_size}-byte hash tables in the segment at "
+                    f"{start:#x}; later tables in that segment were not scanned",
+                )
             done_before += len(data)
             if progress is not None:
                 progress(min(done_before, total), total)
@@ -469,6 +490,8 @@ def scan_view(
                 break
         if result.cancelled or budget - used < min_run:
             break
+    if used >= budget or budget - used < min_run:
+        result.truncated = True
     if used >= budget:
         log("warn", f"stopped after {budget} hash-table entries; later tables were not scanned")
     elif budget - used < min_run:
@@ -482,6 +505,7 @@ def scan_view(
 
     refused_values = set()
     refused_comments = 0
+    capped_values = set()
     processed = 0
     stopped = False
     # a cancel that came before the writing keeps its partial results whole
@@ -499,6 +523,8 @@ def scan_view(
                             result.cancelled = stopped = True
                             break
                         matches = resolver.resolve(entry.value)  # non-empty: the scanner resolved this word
+                        if getattr(matches, "capped", False):
+                            capped_values.add(entry.value)
                         if not state.record(entry.value, matches):
                             refused_values.add(entry.value)
                         if not add_comments:
@@ -515,6 +541,7 @@ def scan_view(
             save_state(bv, state)
         publish_inline(bv, state, inline)
     _warn_state_full(len(refused_values), refused_comments)
+    _warn_capped(len(capped_values), resolver.max_matches)
     return result
 
 

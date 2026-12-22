@@ -151,3 +151,24 @@ def test_identify_report():
     none = identify_report(pairs, [])
     assert "No algorithm explains all samples." in none and "at least two samples" in none
     assert "at least two" not in identify_report(pairs * 2, [])
+
+
+def test_annotations_count_matches_beyond_the_resolver_cap():
+    from hashforge.core.corpus import CorpusLookup
+
+    labels = [f"m{i}.dll!f{i}" for i in range(20)]
+    lookup = CorpusLookup(("a",), labels, [(0x55555555, 0, i) for i in range(20)])
+    matches = Resolver(lookup, max_matches=8).resolve(0x55555555)
+    assert len(matches) == 8
+    assert comment_line(0x55555555, matches).endswith(" (+16 more)")
+    assert inline_label(matches).endswith(" (+19)")
+    row = ResolvedRef(ConstantRef(0x401000, 0x55555555, "f"), matches)
+    assert " (+19) |" in resolution_report("R", [row])
+    # an uncapped tuple is counted as it is
+    assert comment_line(0x55555555, matches[:6]).endswith(" (+2 more)")
+
+
+def test_table_report_says_at_least_when_truncated():
+    hit = TableHit(0, 3, tuple(TableEntry(4 * i, 0x10000 + i, "a", f"k.dll!f{i}") for i in range(3)), 4)
+    assert "at least 1 table(s) found" in table_report("Tables", [(0, hit)], truncated=True)
+    assert "at least" not in table_report("Tables", [(0, hit)])

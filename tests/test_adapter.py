@@ -698,3 +698,47 @@ def test_cancel_before_the_writing_still_annotates_what_was_collected():
 
     result = adapter.resolve_functions(bv, [first, second], resolver(), should_cancel=cancel_after_first)
     assert result.cancelled and result.functions == 1 and result.comments == 600
+
+
+def _colliding_resolver(count=20):
+    from hashforge.core.corpus import CorpusLookup
+
+    labels = [f"m{i}.dll!f{i}" for i in range(count)]
+    return Resolver(CorpusLookup(("a",), labels, [(0x55555555, 0, i) for i in range(count)]), max_matches=8)
+
+
+def test_resolve_reports_matches_beyond_the_resolver_cap():
+    bv = make_view(session_id=91)
+    func = bv.add_function(0x401000, "f", [(push(0x55555555), 0x401000)])
+    result = adapter.resolve_functions(bv, [func], _colliding_resolver())
+    assert result.comments == 1
+    assert func.get_comment_at(0x401000).endswith(" (+16 more)")
+    assert adapter.INLINE.lookup(("session", 91), 0x55555555) == "m0!f0 (+19)"
+    assert sum("1 constant(s) have more than 8 matches" in text for text in _warnings()) == 1
+
+
+def test_scan_reports_tables_beyond_the_resolver_cap():
+    data = struct.pack("<4I", 0x55555555, 0x55555555, 0x55555555, 0)
+    bv = bn.BinaryView(data, start=0x500000, session_id=92)
+    # min_run=1: equal words still form a table
+    result = adapter.scan_view(bv, _colliding_resolver(), min_run=1, word_sizes=(4,))
+    assert result.comments == 3
+    assert bv.get_comment_at(0x500000).endswith(" (+16 more)")
+    assert sum("1 constant(s) have more than 8 matches" in text for text in _warnings()) == 1
+
+
+def test_scan_warns_when_a_segment_reaches_the_hit_cap(monkeypatch):
+    import functools
+
+    monkeypatch.setattr(adapter, "scan_tables_with", functools.partial(scanner.scan_tables_with, max_hits=2))
+    table = [A.ror13(name) for name in ("LoadLibraryA", "GetProcAddress", "VirtualAlloc")]
+    words = (table + [0]) * 5
+    bv = bn.BinaryView(struct.pack(f"<{len(words)}I", *words), start=0x500000, session_id=93)
+    result = adapter.scan_view(bv, resolver(), word_sizes=(4,))
+    assert len(result.tables) == 2 and result.truncated
+    assert any("stopped at the limit of 2 4-byte hash tables in the segment at 0x500000" in text for text in _warnings())
+
+
+def test_complete_scan_is_not_truncated():
+    bv, _ = _table_view()
+    assert not adapter.scan_view(bv, resolver()).truncated

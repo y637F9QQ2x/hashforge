@@ -110,8 +110,8 @@ def parse_pairs(text: str) -> List[Tuple[str, int]]:
 
 
 def select_algorithms(requested: Sequence[object], available: Sequence[str]) -> Tuple[List[str], List[str]]:
-    """Return ``(enabled, unknown)``; an empty request enables everything available."""
-    if not requested:
+    """Return ``(enabled, unknown)``; a request without non-blank entries enables everything available."""
+    if not requested or not any(not isinstance(item, str) or item.strip() for item in requested):
         return list(available), []
     known = set(available)
     enabled: List[str] = []

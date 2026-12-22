@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 from . import jsonsafe
 from .annotate import inline_label
 from .errors import ParseError, shorten
-from .resolver import Match
+from .resolver import Match, Matches
 
 __all__ = [
     "ResolvedState",
@@ -90,11 +90,15 @@ class ResolvedState:
 
     def record(self, value: int, matches: Sequence[Match]) -> bool:
         """Store the matches of ``value``; False when nothing was stored (no matches, or the state is full)."""
-        kept = tuple(matches[:MAX_MATCHES_PER_VALUE])
+        kept: Tuple[Match, ...] = tuple(matches[:MAX_MATCHES_PER_VALUE])
         if not kept:
             return False
+        if isinstance(matches, Matches):  # keep the counts of the matches the resolver left out (not saved)
+            kept = Matches(kept, matches.total, matches.labels)
         old = self.values.get(value)
         if old == kept:
+            if isinstance(kept, Matches):
+                self.values[value] = kept  # same saved text; refreshes the counts
             return True
         if old is None and len(self.values) >= MAX_STATE_VALUES:
             return False

@@ -571,8 +571,9 @@ def cmd_scan_tables(bv: Any) -> HashForgeTask:
             return None
         entries = sum(hit.count for _, hit in result.tables)
         suffix = " (cancelled)" if result.cancelled else ""
-        adapter.log("info", f"found {len(result.tables)} hash table(s) with {entries} entries{suffix}")
-        _show(bv, "HashForge: hash tables", table_report("HashForge hash tables", result.tables))
+        at_least = "at least " if result.truncated else ""
+        adapter.log("info", f"found {at_least}{len(result.tables)} hash table(s) with {entries} entries{suffix}")
+        _show(bv, "HashForge: hash tables", table_report("HashForge hash tables", result.tables, result.truncated))
         return result
 
     return _start("scan for hash tables", work)
@@ -673,6 +674,7 @@ def cmd_import_folder(bv: Any) -> Optional[HashForgeTask]:
         names_total = 0
         chars_total = 0
         failures: List[str] = []
+        unreadable = 0  # export names the parser dropped (unmapped, unterminated, too long or not ASCII)
         for index, path in enumerate(files):
             if names_total > MAX_LABELS or chars_total > MAX_DECOMPRESSED_BYTES:
                 adapter.log(
@@ -688,6 +690,7 @@ def cmd_import_folder(bv: Any) -> Optional[HashForgeTask]:
             except (ParseError, OSError) as exc:
                 failures.append(f"{name}: {exc}")
                 continue
+            unreadable += exports.skipped
             module = normalize_module_name(name)
             if module is None:
                 continue
@@ -700,6 +703,9 @@ def cmd_import_folder(bv: Any) -> Optional[HashForgeTask]:
         modules: List[ModuleExports] = [(module, sorted(names)) for module, names in sorted(merged.items()) if names]
         for failure in failures[:20]:
             adapter.log("debug", f"skipped {failure}")
+        unread = f", {unreadable} export name(s) could not be read" if unreadable else ""
+        if unreadable:
+            adapter.log("warn", f"{unreadable} export name(s) could not be read and were left out of the corpus")
         if not modules:
             adapter.log("warn", f"no export names found in {len(files)} file(s) under {directory}")
             return 0
@@ -711,7 +717,7 @@ def cmd_import_folder(bv: Any) -> Optional[HashForgeTask]:
         adapter.log(
             "info",
             f"imported {added} new export name(s) from {len(modules)} module(s) into {path} "
-            f"({len(failures)} file(s) skipped)",
+            f"({len(failures)} file(s) skipped{unread})",
         )
         return added
 

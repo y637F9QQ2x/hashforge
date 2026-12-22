@@ -139,3 +139,19 @@ def test_inline_registry_concurrent_updates():
         thread.join()
     assert not errors
     assert len(registry.labels_for("a")) == 300 and registry.known(299)
+
+
+def test_capped_matches_keep_the_full_counts():
+    from hashforge.core.resolver import Matches, total_labels, total_matches
+
+    labels = [f"m{i % 10}.dll!f{i % 10}" for i in range(20)]  # 20 matches, 10 distinct labels
+    lookup = CorpusLookup(("a", "b"), labels, [(0x55555555, i % 2, i) for i in range(20)])
+    result = Resolver(lookup, max_matches=8).resolve(0x55555555)
+    assert isinstance(result, Matches) and isinstance(result, tuple)
+    assert len(result) == 8 and result.total == 20 and result.labels == 10 and result.capped
+    assert total_matches(result) == 20 and total_labels(result) == 10
+    whole = Resolver(lookup, max_matches=20).resolve(0x55555555)
+    assert len(whole) == 20 and whole.total == 20 and not whole.capped
+    # plain sequences count what they hold
+    assert total_matches([Match("a", "x"), Match("b", "x")]) == 2 and total_labels([Match("a", "x"), Match("b", "x")]) == 1
+    assert Matches([Match("a", "x")], total=0).total == 1  # never below what the tuple holds

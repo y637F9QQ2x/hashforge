@@ -24,6 +24,7 @@ from .binreader import Buffer
 __all__ = [
     "TableEntry",
     "TableHit",
+    "TableHits",
     "scan_tables",
     "scan_tables_with",
     "DEFAULT_MIN_RUN",
@@ -74,6 +75,22 @@ class TableHit:
         return tuple(seen)
 
 
+class TableHits(List[TableHit]):
+    """The tables one scan reported, sorted by offset (a plain list otherwise).
+
+    ``stop_reason`` is None when the whole buffer was scanned.  Otherwise it
+    names why the scan ended early, so later tables may be missing:
+    ``"max_hits"`` or ``"max_entries"`` (a cap was reached; also set when the
+    cap is reached exactly at the end of the data) or ``"should_stop"``.
+    """
+
+    stop_reason: Optional[str] = None
+
+    @property
+    def truncated(self) -> bool:
+        return self.stop_reason is not None
+
+
 def _validate(word_size: int, min_run: int, step: int, max_hits: int, max_entries: int) -> None:
     if word_size not in (4, 8):
         raise ValueError("word_size must be 4 or 8")
@@ -99,7 +116,7 @@ def scan_tables_with(
     max_entries: int = DEFAULT_MAX_ENTRIES,
     should_stop: Optional[Callable[[], bool]] = None,
     progress: Optional[Callable[[int], None]] = None,
-) -> List[TableHit]:
+) -> TableHits:
     """Scan ``data`` for runs of words that ``resolve`` recognises.
 
     ``word_size`` is 4 (``uint32`` tables) or 8 (``uint64`` slots whose upper
@@ -113,7 +130,7 @@ def scan_tables_with(
     Every :data:`POLL_WORDS` words, ``progress(done)`` receives the number of
     bytes examined so far (at most ``len(data)``) and ``should_stop()`` is
     asked whether to stop; when it returns True the tables found so far are
-    returned.
+    returned.  The result's ``stop_reason`` tells whether the scan ended early.
     """
     step = word_size if step is None else step
     _validate(word_size, min_run, step, max_hits, max_entries)
@@ -143,10 +160,12 @@ def scan_tables_with(
         return not continuing and max_entries - entries_total < min_run
 
     stopped = False
+    cut = False  # the scan ended at max_hits or max_entries
     countdown = poll_every
     words_done = 0
     for phase in range(0, word_size, step):
         if exhausted():
+            cut = True
             break
         usable = (len(view) - phase) // word_size * word_size
         if usable <= 0:
@@ -162,6 +181,7 @@ def scan_tables_with(
                     continued = flush(run, continued)
                     run = []
                     if exhausted(continued):
+                        cut = True
                         break
             else:
                 was_run = bool(run)
@@ -170,6 +190,7 @@ def scan_tables_with(
                     run = []
                 continued = False  # a miss always ends the table, even right after a cut at the cap
                 if was_run and exhausted():
+                    cut = True
                     break
             offset += word_size
             countdown -= 1
@@ -184,9 +205,15 @@ def scan_tables_with(
         if run:
             flush(run, continued)
         if stopped or exhausted():
+            cut = cut or (not stopped and phase + step < word_size)
             break
     hits.sort(key=lambda hit: hit.offset)
-    return hits[:max_hits]
+    result = TableHits(hits[:max_hits])
+    if stopped:
+        result.stop_reason = "should_stop"
+    elif cut or len(hits) > max_hits:
+        result.stop_reason = "max_hits" if len(hits) >= max_hits else "max_entries"
+    return result
 
 
 def scan_tables(
@@ -200,7 +227,7 @@ def scan_tables(
     step: Optional[int] = None,
     max_hits: int = DEFAULT_MAX_HITS,
     max_entries: int = DEFAULT_MAX_ENTRIES,
-) -> List[TableHit]:
+) -> TableHits:
     """Report runs of 3+ consecutive ``algo_name`` hashes known to ``corpus``.
 
     ``corpus`` is anything with ``lookup(algo, value) -> Optional[str]``, such

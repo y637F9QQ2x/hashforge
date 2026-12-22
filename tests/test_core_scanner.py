@@ -274,3 +274,37 @@ def test_a_budget_too_small_for_another_table_stops_the_scan():
     hits = scan_tables_with(_repeating(MAX_TABLE_ENTRIES + 2), 4, _resolve_ror13, max_entries=MAX_TABLE_ENTRIES + 2)
     assert [hit.count for hit in hits] == [MAX_TABLE_ENTRIES, 2]
     assert scan_tables_with(_repeating(10), 4, _resolve_ror13, max_entries=2) == []
+
+
+def _tables(count):
+    """``count`` tables of three entries, each followed by a zero word."""
+    word = lambda value: struct.pack("<I", value)  # noqa: E731
+    return (b"".join(map(word, HASHES[:3])) + word(0)) * count
+
+
+def test_scan_reports_when_it_stops_at_the_hit_cap():
+    hits = scan_tables_with(_tables(5), 4, _resolve_ror13, max_hits=2)
+    assert isinstance(hits, SC.TableHits) and isinstance(hits, list)
+    assert len(hits) == 2 and hits.truncated and hits.stop_reason == "max_hits"
+    # a smaller step scans several phases: the cap still stops it and says so
+    hits = scan_tables_with(_tables(5), 4, _resolve_ror13, max_hits=2, step=1)
+    assert len(hits) == 2 and hits.stop_reason == "max_hits"
+
+
+def test_complete_scan_is_not_truncated():
+    hits = scan_tables_with(_tables(5), 4, _resolve_ror13)
+    assert len(hits) == 5 and not hits.truncated and hits.stop_reason is None
+    hits = scan_tables_with(_tables(5), 4, _resolve_ror13, step=2)
+    assert len(hits) == 5 and hits.stop_reason is None
+    assert scan_tables_with(b"", 4, _resolve_ror13).stop_reason is None
+    assert scan_tables(_tables(2), 4, LOOKUP, "ror13", max_hits=1).stop_reason == "max_hits"
+
+
+def test_scan_reports_the_entry_cap_and_should_stop(monkeypatch):
+    hits = scan_tables_with(_tables(5), 4, _resolve_ror13, max_entries=7)
+    assert len(hits) == 2 and hits.stop_reason == "max_entries"
+    assert scan_tables_with(_repeating(10), 4, _resolve_ror13, max_entries=2).stop_reason == "max_entries"
+    monkeypatch.setattr(SC, "POLL_WORDS", 4)
+    hits = scan_tables_with(_tables(10), 4, _resolve_ror13, should_stop=lambda: True)
+    assert len(hits) == 1 and hits.stop_reason == "should_stop"
+

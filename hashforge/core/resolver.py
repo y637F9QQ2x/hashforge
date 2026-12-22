@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, Hashable, Iterable, List, Mapping, Optional, Tuple
+from typing import Dict, FrozenSet, Hashable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .algorithms import MASK32
 from .corpus import CorpusLookup, split_label
 
 __all__ = [
     "Match",
+    "Matches",
+    "total_matches",
+    "total_labels",
     "normalize_constant",
     "Resolver",
     "InlineRegistry",
@@ -53,6 +56,39 @@ class Match:
     @property
     def export(self) -> str:
         return split_label(self.label)[1]
+
+
+class Matches(Tuple[Match, ...]):
+    """The matches of one constant (a plain tuple otherwise), possibly cut to ``max_matches``.
+
+    ``total`` counts every match and ``labels`` every distinct label, also
+    those left out of the tuple, so annotations can report them.
+    """
+
+    total: int
+    labels: int
+
+    def __new__(cls, matches: Iterable[Match] = (), total: Optional[int] = None, labels: Optional[int] = None) -> "Matches":
+        self = super().__new__(cls, matches)  # type: ignore[arg-type]
+        self.total = max(len(self), len(self) if total is None else total)
+        distinct = len({match.label for match in self})
+        self.labels = max(distinct, distinct if labels is None else labels)
+        return self
+
+    @property
+    def capped(self) -> bool:
+        """True when matches were left out of the tuple."""
+        return self.total > len(self)
+
+
+def total_matches(matches: Sequence[Match]) -> int:
+    """Number of matches, counting those a :class:`Matches` tuple left out."""
+    return max(len(matches), getattr(matches, "total", 0))
+
+
+def total_labels(matches: Sequence[Match]) -> int:
+    """Number of distinct labels, counting those a :class:`Matches` tuple left out."""
+    return max(len({match.label for match in matches}), getattr(matches, "labels", 0))
 
 
 def normalize_constant(value: object) -> Optional[int]:
@@ -97,11 +133,15 @@ class Resolver:
         self.xor_key = xor_key
         self.min_value = min_value
         self.max_matches = max_matches
-        self._cache: Dict[int, Tuple[Match, ...]] = {}
+        self._cache: Dict[int, Matches] = {}
         self._cache_size = cache_size
 
     def resolve(self, value: object) -> Tuple[Match, ...]:
-        """All matches for a constant (empty tuple when it is not a known hash)."""
+        """Matches for a constant (empty tuple when it is not a known hash).
+
+        At most ``max_matches`` are returned, as a :class:`Matches` tuple whose
+        ``total`` and ``labels`` still count the ones left out.
+        """
         observed = normalize_constant(value)
         if observed is None or observed < self.min_value or observed in IGNORED_VALUES:
             return ()
@@ -119,7 +159,8 @@ class Resolver:
         if not found:
             return ()
         found.sort(key=lambda match: self._order[match.algorithm])
-        result = tuple(found[: self.max_matches])
+        # the result keeps the full counts, so annotations do not understate the collisions
+        result = Matches(found[: self.max_matches], len(found), len({match.label for match in found}))
         if len(self._cache) >= self._cache_size:
             self._cache.clear()
         self._cache[observed] = result  # only hits are cached; misses are cheap

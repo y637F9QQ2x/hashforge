@@ -792,3 +792,29 @@ def test_corpus_build_polls_cancellation_inside_one_algorithm(env, monkeypatch):
     assert task.outcome is None and func.comments == {}
     assert task.progress_history == ["HashForge: hashing export names (0/1 algorithms)"] * 2
     assert env.CORPUS._lookup is None
+
+
+def test_cmd_scan_tables_says_at_least_when_a_limit_stopped_the_scan(env, monkeypatch):
+    bn.UI_ENABLED = True
+    monkeypatch.setattr(adapter, "MAX_SCAN_ENTRIES", 3)
+    data = bytearray(0x80)
+    table = [A.ror13(name) for name in ("LoadLibraryA", "GetProcAddress", "connect")]
+    struct.pack_into("<3I", data, 0x20, *table)
+    struct.pack_into("<3I", data, 0x40, *table)
+    bv = bn.BinaryView(bytes(data), start=0x500000, session_id=14)
+    task = env.cmd_scan_tables(bv)
+    assert len(task.outcome.tables) == 1 and task.outcome.truncated
+    assert "at least 1 table(s) found" in bv.reports[0][1]
+    assert any("found at least 1 hash table(s) with 3 entries" in m for m in _messages("info"))
+
+
+def test_cmd_import_folder_reports_unreadable_export_names(env, tmp_path):
+    folder = tmp_path / "dlls"
+    folder.mkdir()
+    (folder / "first.dll").write_bytes(build_pe([b"Good", b"\xffbad", b"has space"]).bytes())
+    (folder / "second.dll").write_bytes(build_pe([b"Other", b"\xfe"]).bytes())
+    bn.queue_response("directory", str(folder))
+    assert env.cmd_import_folder(None).outcome == 2
+    assert any("3 export name(s) could not be read" in m for m in _messages("warn"))
+    assert any("(0 file(s) skipped, 3 export name(s) could not be read)" in m for m in _messages("info"))
+

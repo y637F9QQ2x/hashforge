@@ -95,3 +95,12 @@ def test_select_algorithms():
     available = ["a", "b", "c"]
     assert K.select_algorithms([], available) == (["a", "b", "c"], [])
     assert K.select_algorithms(["c", " a ", "c", "", "zzz", 5], available) == (["c", "a"], ["zzz", "5"])
+
+
+@pytest.mark.parametrize("requested", [[""], [" "], ["", "\t ", "\n"]])
+def test_select_algorithms_with_only_blank_entries_enables_everything(requested):
+    available = ["a", "b", "c"]
+    assert K.select_algorithms(requested, available) == (["a", "b", "c"], [])
+    # a blank entry beside a real one is still ignored
+    assert K.select_algorithms(requested + ["b"], available) == (["b"], [])
+    assert K.select_algorithms(requested + [5], available) == ([], ["5"])
