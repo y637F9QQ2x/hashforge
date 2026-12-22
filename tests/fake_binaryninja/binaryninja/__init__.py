@@ -435,7 +435,8 @@ def get_save_filename_input(prompt: str, ext: str = "", default_name: str = "") 
 def show_message_box(title: str, text: str, buttons: Any = MessageBoxButtonSet.OKButtonSet,
                      icon: Any = MessageBoxIcon.InformationIcon) -> Any:
     MESSAGES.append((title, text, icon))
-    return MessageBoxButtonResult.OKButton
+    queue = RESPONSES.get("message_box")  # tests queue a button result, e.g. YesButton
+    return queue.pop(0) if queue else MessageBoxButtonResult.OKButton
 
 
 def show_markdown_report(title: str, contents: str, plaintext: str = "") -> None:

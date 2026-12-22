@@ -12,6 +12,7 @@ import contextlib
 import functools
 import os
 import threading
+import weakref
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
@@ -36,6 +37,7 @@ __all__ = [
     "ScanResult",
     "log",
     "view_key",
+    "state_lock",
     "module_name",
     "iter_disassembly_constants",
     "iter_il_constants",
@@ -65,9 +67,13 @@ PROGRESS_EVERY = 64
 #: Values resolved per open binary view; consulted by the inline renderer.
 INLINE = InlineRegistry()
 
-#: Serialises every load-modify-save of the per-view state, so two HashForge
-#: tasks never overwrite each other's records.
-_STATE_LOCK = threading.Lock()
+#: Guards :data:`_STATE_LOCKS`.
+_STATE_LOCKS_GUARD = threading.Lock()
+#: One lock per binary view (keyed by :func:`view_key`) that serialises every
+#: load-modify-save of that view's state, so two HashForge tasks never overwrite
+#: each other's records, while tasks on different views do not wait for each other.
+#: A lock is dropped once no task holds a reference to it.
+_STATE_LOCKS: "weakref.WeakValueDictionary[object, threading.Lock]" = weakref.WeakValueDictionary()
 
 _CONSTANT_TOKENS = frozenset(
     {InstructionTextTokenType.IntegerToken, InstructionTextTokenType.PossibleAddressToken}
@@ -95,6 +101,17 @@ def view_key(bv: object) -> object:
         return ("session", bv.file.session_id)  # type: ignore[attr-defined]
     except Exception:
         return ("file", getattr(getattr(bv, "file", None), "filename", id(bv)))
+
+
+def state_lock(bv: object) -> threading.Lock:
+    """The lock that serialises state updates of ``bv`` (shared by every task on the same view)."""
+    key = view_key(bv)
+    with _STATE_LOCKS_GUARD:
+        lock = _STATE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STATE_LOCKS[key] = lock
+        return lock
 
 
 def is_big_endian(bv: object) -> bool:
@@ -235,7 +252,7 @@ def publish_inline(bv: object, state: ResolvedState, enabled: bool = True) -> No
 
 def restore_inline(bv: object, enabled: bool = True) -> int:
     """Reload inline labels from stored state (used when a database is reopened)."""
-    with _STATE_LOCK:
+    with state_lock(bv):
         state = load_state(bv)
         if state.values:
             publish_inline(bv, state, enabled)
@@ -342,7 +359,7 @@ def resolve_functions(
     stopped = False
     # a cancel that came before the writing keeps its partial results whole
     write_cancel = None if result.cancelled else should_cancel
-    with _STATE_LOCK:
+    with state_lock(bv):
         state = load_state(bv, strict=True)
         try:
             with _undo_group(bv):
@@ -437,6 +454,7 @@ def scan_view(
     inline: bool = True,
     should_cancel: Optional[ShouldCancel] = None,
     progress: Optional[Progress] = None,
+    unaligned: bool = False,
 ) -> ScanResult:
     """Find hash tables (words in the view's byte order) in readable segments and comment every entry.
 
@@ -444,9 +462,12 @@ def scan_view(
     keeps the tables found so far; they are annotated.  Raises
     :class:`StoredStateError`, before anything is written, when the view holds
     state that cannot be read.  ``progress(done, total)`` counts scanned bytes
-    over all segments and word sizes.
+    over all segments and word sizes.  With ``unaligned`` tables are also
+    looked for at every byte offset (each misaligned phase is scanned too); the
+    scanner reports progress in bytes of the segment for every phase together.
     """
     result = ScanResult()
+    step = 1 if unaligned else None
     budget = MAX_SCAN_ENTRIES
     plan, _ = _region_plan(bv, MAX_REGION_BYTES, MAX_TOTAL_SCAN_BYTES)
     total = sum(length for _, length in plan) * len(word_sizes)
@@ -469,7 +490,7 @@ def scan_view(
                 report = functools.partial(_report_scan, progress, done_before, total)
             hits = scan_tables_with(
                 data, word_size, resolver.resolve_word, min_run=min_run, big_endian=big_endian,
-                max_entries=budget - used, should_stop=should_cancel, progress=report,
+                max_entries=budget - used, should_stop=should_cancel, progress=report, step=step,
             )
             for hit in hits:
                 result.tables.append((start, hit))
@@ -510,7 +531,7 @@ def scan_view(
     stopped = False
     # a cancel that came before the writing keeps its partial results whole
     write_cancel = None if result.cancelled else should_cancel
-    with _STATE_LOCK:
+    with state_lock(bv):
         state = load_state(bv, strict=True)
         try:
             with _undo_group(bv):
@@ -583,7 +604,7 @@ def clear_annotations(
     the stored state and the inline labels, so running it again finishes the
     job (removing lines is idempotent).
     """
-    with _STATE_LOCK:
+    with state_lock(bv):
         state = load_state(bv)
         records = sorted(state.comments, key=lambda item: (item[0], item[1] or 0))
         total = len(records)

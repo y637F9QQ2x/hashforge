@@ -29,6 +29,9 @@ __all__ = [
     "resolution_report",
     "table_report",
     "identify_report",
+    "algorithm_counts",
+    "lookup_report",
+    "corpus_report",
     "MAX_REPORT_ROWS",
 ]
 
@@ -164,6 +167,10 @@ def resolution_report(title: str, rows: Sequence[ResolvedRef]) -> str:
             )
         if len(rows) > MAX_REPORT_ROWS:
             lines += ["", f"{len(rows) - MAX_REPORT_ROWS} more row(s) not shown."]
+        # Real samples nearly always use one algorithm; hits spread thinly over many
+        # algorithms suggest coincidental matches.
+        lines += ["", "## Constants per algorithm", "", "| Algorithm | Constants |", "|---|---|"]
+        lines += [f"| {_cell(algorithm)} | {count} |" for algorithm, count in algorithm_counts(rows)]
     return "\n".join(lines) + "\n"
 
 
@@ -189,6 +196,44 @@ def table_report(title: str, hits: Sequence[Tuple[int, TableHit]], truncated: bo
     return "\n".join(lines) + "\n"
 
 
+def algorithm_counts(rows: Sequence[ResolvedRef]) -> List[Tuple[str, int]]:
+    """Constants per algorithm (counted once per algorithm that explains them), most hits first."""
+    counts: dict = {}
+    for row in rows:
+        for algorithm in dict.fromkeys(match.algorithm for match in row.matches):
+            counts[algorithm] = counts.get(algorithm, 0) + 1
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+
+
+def lookup_report(value: int, matches: Sequence[Tuple[str, str]], xor_key: int = 0) -> str:
+    """Markdown list of every ``(algorithm, label)`` pair a value resolves to (no cap but the row limit)."""
+    lines = [f"# HashForge lookup of 0x{value:08x}", ""]
+    if xor_key:
+        lines += [f"Looked up as 0x{value ^ xor_key:08x} (XOR key 0x{xor_key:08x}).", ""]
+    lines += [f"{len(matches)} match(es).", ""]
+    if matches:
+        lines += ["| Name | Algorithm |", "|---|---|"]
+        lines += [f"| {_cell(label)} | {_cell(algorithm)} |" for algorithm, label in matches[:MAX_REPORT_ROWS]]
+        if len(matches) > MAX_REPORT_ROWS:
+            lines += ["", f"{len(matches) - MAX_REPORT_ROWS} more match(es) not shown."]
+    return "\n".join(lines) + "\n"
+
+
+def corpus_report(modules: Sequence[Tuple[str, Sequence[str]]], location: str = "") -> str:
+    """Markdown summary of the user corpus: modules and their export-name counts."""
+    names = sum(len(exports) for _, exports in modules)
+    lines = ["# HashForge user corpus", ""]
+    if location:
+        lines += [f"Stored in `{location.replace('`', '')}`.", ""]
+    lines += [f"{len(modules)} module(s), {names} export name(s).", ""]
+    if modules:
+        lines += ["| Module | Export names |", "|---|---|"]
+        lines += [f"| {_cell(module)} | {len(exports)} |" for module, exports in modules[:MAX_REPORT_ROWS]]
+        if len(modules) > MAX_REPORT_ROWS:
+            lines += ["", f"{len(modules) - MAX_REPORT_ROWS} more module(s) not shown."]
+    return "\n".join(lines) + "\n"
+
+
 def identify_report(pairs: Sequence[Tuple[str, int]], results: Sequence[Identification]) -> str:
     """Markdown summary of an algorithm identification run."""
     lines = ["# HashForge algorithm identification", "", "Samples:", ""]
@@ -203,4 +248,8 @@ def identify_report(pairs: Sequence[Tuple[str, int]], results: Sequence[Identifi
         for result in results:
             key = f"0x{result.key:08x}" if result.method in ("xor", "add") else (str(result.key) if result.method == "ror" else "")
             lines.append(f"| {_cell(result.algorithm)} | {result.method} | {key} | {_cell(result.describe())} |")
+        entries = [entry for entry in (result.custom_algorithm() for result in results) if entry]
+        if entries:
+            lines += ["", "Entries for the `hashforge.customAlgorithms` setting:", ""]
+            lines += [f"- `{entry}`" for entry in entries]
     return "\n".join(lines) + "\n"

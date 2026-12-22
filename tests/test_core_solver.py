@@ -117,3 +117,106 @@ def test_readme_identify_example_is_explained():
     example = re.search(r"Identify hash algorithm\.\.\.` \| Asks for samples such as `([^`]+)`", text)
     assert example is not None
     assert identify(parse_pairs(example.group(1)), A.BUILTIN_ALGORITHMS.values())
+
+
+# --------------------------------------------------------------------------- generalised rotation search
+
+from _vectors import METASPLOIT_BLOCK_API  # noqa: E402
+from hashforge.core.config import parse_custom_algorithms  # noqa: E402
+from hashforge.core.solver import rotation_hash, split_sample  # noqa: E402
+
+
+def _entry_reproduces(result, pairs):
+    """The custom-algorithm entry of ``result`` compiles and hashes every sample to its value."""
+    entry = result.custom_algorithm()
+    algorithms, errors = parse_custom_algorithms([entry], reserved=set(A.algorithm_names()))
+    assert errors == [] and [algorithm.name for algorithm in algorithms] == [result.algorithm]
+    hasher = algorithms[0].name_hasher()
+    return all(hasher(split_sample(name)[0]) == value for name, value in pairs)
+
+
+def test_rotation_hash_matches_the_generic_ror_hash():
+    for n in (1, 7, 13, 31):
+        assert rotation_hash(b"GetProcAddress", n) == A.ror_n(b"GetProcAddress", n)
+        assert rotation_hash(b"GetProcAddress", n, terminator=1) == A.ror_n(b"GetProcAddress\x00", n)
+        assert rotation_hash(b"ab", n, terminator=2) == A.ror_n(b"ab\x00\x00", n)
+    h = 0
+    for c in b"VirtualAlloc":
+        h = A.rotate_right_32(h, 5) ^ c
+    assert rotation_hash(b"VirtualAlloc", 5, "xor") == h
+
+
+@pytest.mark.parametrize("combine", ["add", "xor"])
+@pytest.mark.parametrize("transform", ["", "upper", "wide"])
+@pytest.mark.parametrize("terminator", [False, True])
+def test_identify_finds_every_rotation_variant_and_a_working_custom_entry(combine, transform, terminator):
+    n = 11
+    extra = (2 if transform == "wide" else 1) if terminator else 0
+    pairs = [(name, rotation_hash(A.TRANSFORMS[transform](name), n, combine, extra)) for name in NAMES[:3]]
+    results = [result for result in identify(pairs, SINGLE_INPUT) if result.method == "ror"]
+    expected = f"ror{n}_{combine}" + ("_nul" if terminator else "") + (f"_{transform}" if transform else "")
+    matching = [result for result in results if result.algorithm == expected]
+    assert len(matching) == 1, results
+    result = matching[0]
+    assert (result.key, result.combine, result.transform, result.terminator) == (n, combine, transform, terminator)
+    assert _entry_reproduces(result, pairs)
+
+
+def test_identify_metasploit_function_hash_with_terminator():
+    # block_api hashes the function name with its NUL byte; ror13 of "LoadLibraryA\0"
+    pairs = [("LoadLibraryA", A.ror13(b"LoadLibraryA\x00")), ("GetProcAddress", A.ror13(b"GetProcAddress\x00"))]
+    results = identify(pairs, SINGLE_INPUT)
+    found = [result for result in results if result.algorithm == "ror13_add_nul"]
+    assert found and found[0].custom_algorithm() == "ror13_add_nul: h = ror(h, 13) + c; final h = ror(h, 13);"
+    assert found[0].describe() == "ror13_add_nul (h = ror(h, 13) + c, NUL terminator included)"
+    assert _entry_reproduces(found[0], pairs)
+
+
+def test_identify_does_not_repeat_the_upper_and_wide_builtins():
+    upper = identify([("LoadLibraryA", A.ror13_upper("LoadLibraryA"))], SINGLE_INPUT)
+    assert Identification("ror13_upper", "plain") in upper
+    assert not any(result.algorithm == "ror13_add_upper" for result in upper)
+    wide = identify([("KERNEL32.DLL", 0x6A4ABC5B)], SINGLE_INPUT)  # ReflectiveLoader's KERNEL32DLL_HASH
+    assert Identification("ror13_wide", "plain") in wide
+    assert not any(result.algorithm == "ror13_add_wide" for result in wide)
+
+
+def test_wide_terminator_that_rotates_a_full_turn_is_not_reported_twice():
+    pairs = [(name, rotation_hash(A.widen(name), 16)) for name in NAMES[:2]]
+    names = [result.algorithm for result in identify(pairs, SINGLE_INPUT)]
+    assert "ror16_add_wide" in names and "ror16_add_nul_wide" not in names
+
+
+def test_identify_module_qualified_samples():
+    pairs = [(f"{module}!{name}", value) for module, name, value in METASPLOIT_BLOCK_API[:3]]
+    results = identify(pairs, A.BUILTIN_ALGORITHMS.values())
+    assert Identification("ror13_additive", "plain") in results
+    assert identify(pairs[:1], A.BUILTIN_ALGORITHMS.values())[0] == Identification("ror13_additive", "plain")
+    keyed = [(name, value ^ 0x01020304) for name, value in pairs]
+    assert Identification("ror13_additive", "xor", 0x01020304) in identify(keyed, A.BUILTIN_ALGORITHMS.values())
+    # the other algorithms hash the export part of a module-qualified sample
+    plain = identify([("kernel32.dll!LoadLibraryA", 0xEC0E4E8E)], SINGLE_INPUT)
+    assert Identification("ror13", "plain") in plain
+    # mixed samples: the module-dependent algorithm is not tried
+    mixed = [pairs[0], ("GetProcAddress", 0x7802F749)]
+    assert not any(result.algorithm == "ror13_additive" for result in identify(mixed, A.BUILTIN_ALGORITHMS.values()))
+
+
+def test_split_sample():
+    assert split_sample("kernel32.dll!LoadLibraryA") == (b"LoadLibraryA", b"kernel32.dll")
+    assert split_sample(b"a!b!c") == (b"b!c", b"a")
+    assert split_sample("LoadLibraryA") == (b"LoadLibraryA", None)
+    assert split_sample("!Name") == (b"!Name", None)
+    assert split_sample(" !Name") == (b" !Name", None)
+    assert split_sample("mod!") == (b"mod!", None)
+
+
+def test_identification_rotation_descriptions_and_entries():
+    assert Identification("crc32", "plain").custom_algorithm() is None
+    assert Identification("djb2", "xor", 1).custom_algorithm() is None
+    assert Identification("ror7_add", "ror", 7).custom_algorithm() == "ror7_add: h = ror(h, 7) + c;"
+    wide = Identification("ror9_xor_nul_wide", "ror", 9, "xor", "wide", True)
+    assert wide.describe() == "ror9_xor_nul_wide (h = ror(h, 9) ^ c, UTF-16LE name, NUL terminator included)"
+    assert wide.custom_algorithm() == "ror9_xor_nul_wide: h = ror(h, 9) ^ c; final h = ror(h, 18);"
+    upper = Identification("ror3_add_upper", "ror", 3, "add", "upper")
+    assert upper.describe() == "ror3_add_upper (h = ror(h, 3) + c, ASCII upper-cased name)"

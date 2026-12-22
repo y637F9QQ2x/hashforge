@@ -26,7 +26,7 @@ network. It ships no export names of its own (see
 - [Corpus and data files](#corpus-and-data-files)
 - [Security](#security)
 - [Limitations](#limitations)
-- [Tests](#tests)
+- [Development](#development)
 - [Repository layout](#repository-layout)
 - [Prior art](#prior-art)
 - [License](#license)
@@ -45,11 +45,15 @@ network. It ships no export names of its own (see
   constant renderer API. Only values resolved in the same binary are rendered.
 - Scans readable segments for hash tables: runs of at least three consecutive,
   distinct known hashes stored as 32-bit words, or as 64-bit words whose upper
-  half is zero, at offsets that are a multiple of the word size. Every entry
-  gets a comment.
-- Identifies the algorithm behind known `name=hash` samples, including a
-  32-bit XOR or additive key (needs two or more samples) and the rotation
-  count of generic `h = ror(h, n) + c` hashes.
+  half is zero, at offsets that are a multiple of the word size (optionally at
+  every byte offset). Every entry gets a comment.
+- Identifies the algorithm behind known `name=hash` or `module!name=hash`
+  samples, including a 32-bit XOR or additive key (needs two or more samples)
+  and generic rotation hashes (`h = ror(h, n) + c` or `^ c`, over the raw,
+  ASCII upper-cased or UTF-16LE name, with or without the NUL terminator), for
+  which it writes a ready `hashforge.customAlgorithms` entry.
+- Lists every name and algorithm one constant resolves to, and reports how
+  many constants each algorithm resolved.
 - Builds its corpus offline from names you add: the exports of the open
   binary, or of every DLL in a folder, read with HashForge's own PE
   export-table parser.
@@ -84,10 +88,14 @@ empty, the resolve, scan and export commands say so and change nothing.
 | `Plugins > HashForge > Resolve API hashes in all functions` | Resolves constants in every function, adds comments, shows a report (UI only). A function whose instructions or IL cannot be read is skipped and counted in the log. |
 | `Plugins > HashForge > Resolve API hashes in current function` | The same for the selected function. |
 | `Plugins > HashForge > Scan data for hash tables` | Scans readable segments for hash tables and comments every entry. Progress is shown as a percentage; cancelling keeps and annotates the tables found so far. |
-| `Plugins > HashForge > Identify hash algorithm...` | Asks for samples such as `LoadLibraryA=0xEC0E4E8E, GetProcAddress=0x7C0DFCAA` and reports which algorithm, key or rotation explains all of them. Algorithms that also hash the module name (`ror13_additive`, Metasploit `block_api`) are not identified, because the samples carry no module. |
+| `Plugins > HashForge > Identify hash algorithm...` | Asks for samples such as `LoadLibraryA=0xEC0E4E8E, GetProcAddress=0x7C0DFCAA` and reports which algorithm, key or rotation hash explains all of them. A sample written as `module!name=hash` (for example `kernel32.dll!LoadLibraryA=0x0726774C`) carries its module: algorithms that also hash the module name (`ror13_additive`, Metasploit `block_api`) are tried only when every sample has one, and the other algorithms hash the part after `!`. For a rotation hash the report lists a ready `hashforge.customAlgorithms` entry. |
+| `Plugins > HashForge > Look up hash value...` | Asks for a constant (`0x` hex or decimal) and lists every name and algorithm it resolves to under the current settings (enabled algorithms, XOR key, minimum value), also when a comment shows only the first four with "(+N more)". |
 | `Plugins > HashForge > Corpus > Add exports of this binary` | Adds the exported names of the open binary (for example a DLL from the analysed system) to the user corpus. |
 | `Plugins > HashForge > Corpus > Import exports from DLL folder...` | Reads the export tables of every `.dll`, `.exe`, `.sys`, `.drv`, `.ocx`, `.cpl` and `.efi` file in a folder (not recursive) and adds the names to the user corpus. At most 16,384 files are read, in name order; a warning is logged when the folder holds more. |
 | `Plugins > HashForge > Corpus > Export hash database...` | Writes the hash lookup for the enabled algorithms to a `.json.gz` file. |
+| `Plugins > HashForge > Corpus > Show corpus summary` | Lists the modules of the user corpus with their number of export names (report in the UI, totals in the log). |
+| `Plugins > HashForge > Corpus > Remove module...` | Asks for a module name (for example `kernel32.dll`) and removes it and its export names from the user corpus. |
+| `Plugins > HashForge > Corpus > Clear corpus...` | After a confirmation, removes every module and export name from the user corpus. Files listed in `hashforge.extraDatabases` are not changed. |
 | `Plugins > HashForge > Clear HashForge annotations` | Removes the HashForge comment lines and the stored state from the binary. If it is cancelled, the stored state is kept; run it again to finish. |
 
 A typical session:
@@ -100,8 +108,9 @@ A typical session:
 3. If nothing resolves but you know (for example from a debugger) which API
    one constant stands for, run **Identify hash algorithm...** with that
    `name=hash` pair; add a second pair to detect an XOR or additive key. Put a
-   reported XOR key into the `hashforge.xorKey` setting and resolve again.
-   Identification needs no corpus.
+   reported XOR key into the `hashforge.xorKey` setting, or a reported
+   custom-algorithm entry into `hashforge.customAlgorithms`, and resolve
+   again. Identification needs no corpus.
 4. Run **Scan data for hash tables** to find arrays of hashes in data.
 
 A folder holding only the DLLs you need (for example copies of
@@ -122,17 +131,18 @@ or a corpus file change.
 Settings are under `Settings > HashForge`. They are stored per user only (not
 per project or per database).
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `hashforge.algorithms` | all 22 built-in names | Built-in algorithms to use. An empty list enables all of them. |
-| `hashforge.customAlgorithms` | empty | Custom algorithms, one `name: program` entry each (see below). They are always used. |
-| `hashforge.xorKey` | empty | 32-bit key XORed into every constant before lookup (`0x` hex or decimal). |
-| `hashforge.minValue` | 65536 | Constants below this value are never treated as hashes. |
-| `hashforge.minTableRun` | 3 | Minimum number of consecutive distinct known hashes that form a table. |
-| `hashforge.extraDatabases` | empty | Paths of hash database files (written by **Export hash database...**) to load as well. Built-in algorithms that `hashforge.algorithms` leaves out are ignored in these files too. |
-| `hashforge.addComments` | true | Write comments at resolved constants and table entries. |
-| `hashforge.inlineRendering` | true | Render resolved names in High Level IL. A change takes effect the next time a HashForge command runs or a database is opened. |
-| `hashforge.scanIL` | true | Also look at Medium Level IL constants, which finds values that are built by more than one instruction. |
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `hashforge.algorithms` | Algorithms | all 22 built-in names | Built-in algorithms to use. An empty list enables all of them. |
+| `hashforge.customAlgorithms` | Custom algorithms | empty | Custom algorithms, one `name: program` entry each (see below). They are always used. |
+| `hashforge.xorKey` | XOR key | empty | 32-bit key XORed into every constant before lookup (`0x` hex or decimal). |
+| `hashforge.minValue` | Minimum constant value | 65536 | Constants below this value are never treated as hashes. |
+| `hashforge.minTableRun` | Minimum table length | 3 | Minimum number of consecutive distinct known hashes that form a table. |
+| `hashforge.extraDatabases` | Extra hash databases | empty | Paths of hash database files (written by **Export hash database...**) to load as well. Built-in algorithms that `hashforge.algorithms` leaves out are ignored in these files too. |
+| `hashforge.addComments` | Add comments | true | Write comments at resolved constants and table entries. |
+| `hashforge.inlineRendering` | Inline rendering | true | Render resolved names in High Level IL. A change takes effect the next time a HashForge command runs or a database is opened. |
+| `hashforge.scanIL` | Scan IL constants | true | Also look at Medium Level IL constants, which finds values that are built by more than one instruction. |
+| `hashforge.scanUnaligned` | Scan unaligned tables | false | **Scan data for hash tables** also looks for tables at offsets that are not a multiple of the word size (packed tables in shellcode). The scan then reads every segment once per byte offset of a word, so it takes up to eight times longer. |
 
 Earlier releases also had a `hashforge.useBundledCorpus` setting. It is no
 longer read, because HashForge no longer ships a corpus; names already in the
@@ -208,8 +218,9 @@ log and ignored.
   names are read from DLLs that you supply, on your own machine; HashForge
   never sends them anywhere.
 - User corpus: `<Binary Ninja user folder>/hashforge/user_exports.json.gz`,
-  created by the two corpus commands. It is the only source of names that
-  HashForge hashes itself.
+  created by the two corpus commands that add names. It is the only source of
+  names that HashForge hashes itself. **Show corpus summary** lists it,
+  **Remove module...** and **Clear corpus...** shrink it.
 - Hash database (`hashforge-hashdb` JSON, gzip-compressed): written by
   **Export hash database...** and loaded through `hashforge.extraDatabases`.
   It maps every hash of every algorithm to `module!export`, keeping all names,
@@ -246,9 +257,16 @@ log and ignored.
 - Constants are taken from disassembly operands and from Medium Level IL
   constants. Hashes that are computed at run time or read through pointers
   are not found unless they sit in a data table that the scanner sees.
-- **Identify hash algorithm...** does not try `ror13_additive` (Metasploit
-  `block_api`), whose value depends on the module name as well; resolve such
-  constants against a corpus that holds the module's exports instead.
+- **Identify hash algorithm...** tries `ror13_additive` (Metasploit
+  `block_api`), whose value depends on the module name as well, only when
+  every sample is written as `module!name=hash`. A sample name that contains
+  `!` is always read this way (no PE export name contains `!`). The rotation
+  search covers rotations by 1 to 31 with `+` or `^`, raw, ASCII upper-cased
+  or UTF-16LE names and an optional NUL terminator; lower-cased names, hashes
+  of module names alone and other hash shapes are not tried.
+- The resolve report counts the constants each algorithm explains. Real
+  samples nearly always use one algorithm, so a few hits spread over many
+  algorithms are more likely to be coincidental matches.
 - More corpus names and more enabled algorithms mean more chances of a
   coincidental match; check results that look out of place. Resolution is
   limited to values of at least `hashforge.minValue`.
@@ -271,10 +289,11 @@ log and ignored.
   it was derived from Microsoft's binaries and its license could not be
   stated with certainty.
 - The table scanner reads at most 64 MiB of each segment and 512 MiB of
-  segments in total (a warning names the first segment left out), and only
-  words at offsets that are a multiple of the word size (4 or 8) from the
-  segment start. A table at an unaligned offset, as hand-written shellcode
-  sometimes places it, is not found.
+  segments in total (a warning names the first segment left out). By default
+  it reads only words at offsets that are a multiple of the word size (4 or 8)
+  from the segment start, so a table at an unaligned offset, as hand-written
+  shellcode sometimes places it, is found only with `hashforge.scanUnaligned`
+  enabled.
 - One table is reported with at most 4,096 entries; a longer run continues as
   the next table, which starts where the previous one ends. One scan reports
   at most 100,000 table entries; when it stops there, a warning says that
@@ -282,9 +301,9 @@ log and ignored.
 - Undo removes the comments of a command but not the stored state, so inline
   labels stay until **Clear HashForge annotations** is run.
 
-## Tests
+## Development
 
-Run from the repository root:
+Run the tests from the repository root:
 
 ```
 python -m pip install pytest "coverage[toml]"
@@ -310,7 +329,9 @@ is required. The suite covers:
   programs, the step limit, and fuzzing with 2,500 random sources in each of
   three generators;
 - the XOR/additive key solvers with synthetic keys, rotation detection for
-  every count from 1 to 31, and algorithm identification;
+  every count from 1 to 31, and algorithm identification (rotation variants,
+  `module!name` samples and the generated custom-algorithm entries, which are
+  compiled and checked against the samples);
 - the table scanner on crafted buffers (alignment, endianness, 64-bit slots,
   run splitting) and 2,000 random buffers;
 - the PE export parser on generated PE32 and PE32+ images, malformed images,
@@ -319,6 +340,9 @@ is required. The suite covers:
 - corpus and hash-database encoding, decoding, caps and 2,500 mutated blobs
   for each format, plus 2,500 mutated state documents, and the order of
   colliding labels after a reload or a merge;
+- 2,000 seeded mutations each for the hardened JSON reader, the sample
+  parser, the number parser and the custom-algorithm parser
+  (`tests/test_core_fuzz.py`);
 - the Binary Ninja glue against the stub: commands, settings, background
   tasks, comments, undo grouping, metadata, the constant renderer, and
   registration of the folder under a random package name;
@@ -364,16 +388,17 @@ tests/                   pytest suite and the Binary Ninja stub
 
 ## Prior art
 
-HashForge follows a path that others opened first, and we are sincerely
-grateful to them for sharing their work. The tools below are more mature, and
-HashDB in particular knows far more algorithms; HashForge is a modest,
-independent helper that covers only part of the same ground.
+The tools below resolve API hashes as well, and HashForge builds on ideas
+they made public. HashDB and its community-maintained collection cover many
+more hash algorithms than HashForge does.
 
-Inside Binary Ninja it adds a one-step resolve across a whole function or the
-program, a scan of data segments for tables of known hashes, recovery of a
-32-bit XOR or additive key and the rotation count of a generic rotate-add hash
-from known name and hash samples, and a small sandboxed description language
-for an unknown hash routine.
+HashForge works offline from export names that you read from DLLs on your own
+system. Inside Binary Ninja it resolves the constants of one function or of
+the whole program in one step, scans data segments for tables of known
+hashes, recovers a 32-bit XOR or additive key or a rotation hash from known
+name and hash samples, accepts custom algorithms written in a small sandboxed
+language, and labels resolved constants inline in High Level IL through
+Binary Ninja's constant renderer.
 
 - [HashDB for IDA](https://github.com/OALabs/hashdb-ida) by OALabs
   (BSD-3-Clause), together with the HashDB lookup service and its
@@ -399,12 +424,6 @@ for an unknown hash routine.
   (public domain); the hash of sdbm, the public-domain database library by
   Ozan Yigit; and the one-at-a-time hash by Bob Jenkins. CRC-32 is computed
   with Python's `zlib` module.
-
-HashForge's own scope is narrow: it works offline from export names that you
-read from DLLs on your own system, accepts custom algorithms written in a
-small language, can solve an XOR or additive key or a rotation count from
-known samples, and labels resolved constants inline in High Level IL through
-Binary Ninja's constant renderer.
 
 No code from these projects is used; this implementation follows the public
 PE format documentation and the published descriptions of the hash

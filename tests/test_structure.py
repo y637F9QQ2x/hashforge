@@ -219,3 +219,17 @@ def test_readme_documents_every_command_setting_and_algorithm():
         assert f"`{key}`" in readme, key
     for name in algorithm_names():
         assert f"`{name}`" in readme, name
+
+
+_OS_MODULES = {"os", "nt", "posix", "posixpath", "ntpath"}
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=os.path.basename)
+def test_core_imports_no_os_module(path):
+    # The core does no file or process work at all, so it needs no os module. Checking the import
+    # itself also covers aliases ("import os as o") and "from os import rmdir" style imports that
+    # an attribute-name list would miss.
+    for node, module, level in _imports(_parse(path)):
+        if level:
+            continue
+        assert module.split(".")[0] not in _OS_MODULES, f"{path}:{node.lineno} imports {module}"

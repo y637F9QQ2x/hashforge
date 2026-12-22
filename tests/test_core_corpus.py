@@ -984,3 +984,12 @@ def test_error_messages_shorten_untrusted_text():
     with pytest.raises(CorpusError) as info:
         CorpusLookup.from_mapping({"a" * 70_000: {}})
     assert len(str(info.value)) < 200
+
+
+def test_remove_modules():
+    kept, removed = C.remove_modules(MODULES, [" KERNEL32.DLL ", "missing.dll", 5, "bad!name"])
+    assert removed == ["kernel32.dll"]
+    assert [module for module, _ in kept] == ["kernelbase.dll", "ws2_32.dll"]
+    assert dict(kept)["ws2_32.dll"] == ["WSAStartup", "connect"]
+    assert C.remove_modules(MODULES, []) == (C.merge_exports(MODULES), [])
+    assert C.remove_modules([], ["kernel32.dll"]) == ([], [])

@@ -62,6 +62,7 @@ __all__ = [
     "encode_exports",
     "decode_exports",
     "merge_exports",
+    "remove_modules",
     "gunzip_capped",
     "loads_json",
 ]
@@ -233,6 +234,23 @@ def merge_exports(*groups: Iterable[Tuple[str, Iterable[str]]]) -> List[ModuleEx
                 if is_valid_export_name(export):
                     bucket.add(export)
     return [(module, sorted(merged[module])) for module in sorted(merged) if merged[module]]
+
+
+def remove_modules(modules: Iterable[Tuple[str, Iterable[str]]], names: Iterable[object]) -> Tuple[List[ModuleExports], List[str]]:
+    """``modules`` without the modules named in ``names`` (compared after normalisation).
+
+    Returns the remaining corpus (normalised as by :func:`merge_exports`) and
+    the canonical names of the modules that were removed, in corpus order.
+    """
+    wanted = {canonical for canonical in (normalize_module_name(name) for name in names) if canonical is not None}
+    kept: List[ModuleExports] = []
+    removed: List[str] = []
+    for module, exports in merge_exports(modules):
+        if module in wanted:
+            removed.append(module)
+        else:
+            kept.append((module, exports))
+    return kept, removed
 
 
 def encode_exports(modules: Iterable[Tuple[str, Iterable[str]]]) -> bytes:

@@ -172,3 +172,54 @@ def test_table_report_says_at_least_when_truncated():
     hit = TableHit(0, 3, tuple(TableEntry(4 * i, 0x10000 + i, "a", f"k.dll!f{i}") for i in range(3)), 4)
     assert "at least 1 table(s) found" in table_report("Tables", [(0, hit)], truncated=True)
     assert "at least" not in table_report("Tables", [(0, hit)])
+
+
+def test_identify_report_lists_custom_algorithm_entries():
+    pairs = [("LoadLibraryA", 0xEC0E4E8E)]
+    report = identify_report(pairs, [Identification("ror13", "plain"), Identification("ror7_add", "ror", 7)])
+    assert "Entries for the `hashforge.customAlgorithms` setting:" in report
+    assert "- `ror7_add: h = ror(h, 7) + c;`" in report
+    assert "customAlgorithms" not in identify_report(pairs, [Identification("ror13", "plain")])
+
+
+def test_algorithm_counts_and_the_per_algorithm_section():
+    rows = [
+        ResolvedRef(ConstantRef(0x1000, 1), (Match("ror13", "a.dll!x"), Match("ror13", "b.dll!x"), Match("crc32", "a.dll!y"))),
+        ResolvedRef(ConstantRef(0x1004, 2), (Match("ror13", "a.dll!z"),)),
+        ResolvedRef(ConstantRef(0x1008, 3), (Match("djb2", "a.dll!w"),)),
+    ]
+    assert N.algorithm_counts(rows) == [("ror13", 2), ("crc32", 1), ("djb2", 1)]
+    assert N.algorithm_counts([]) == []
+    report = resolution_report("R", rows)
+    section = report[report.index("## Constants per algorithm"):]
+    assert "| ror13 | 2 |" in section and "| crc32 | 1 |" in section and "| djb2 | 1 |" in section
+    assert section.index("ror13") < section.index("crc32") < section.index("djb2")
+    assert "## Constants per algorithm" not in resolution_report("Empty", [])
+    hostile = [ResolvedRef(ConstantRef(0x1000, 1), (Match("a|b", "m.dll!x"),))]
+    assert "| a\\|b | 1 |" in resolution_report("R", hostile)
+
+
+def test_lookup_report(monkeypatch):
+    matches = [("ror13", "kernel32.dll!LoadLibraryA"), ("ror13", "kernelbase.dll!LoadLibraryA"), ("x|y", "m.dll![z]")]
+    report = N.lookup_report(0xEC0E4E8E, matches)
+    assert report.startswith("# HashForge lookup of 0xec0e4e8e\n")
+    assert "3 match(es)." in report and "XOR key" not in report
+    assert "| kernelbase.dll!LoadLibraryA | ror13 |" in report
+    assert "| m.dll!\\[z\\] | x\\|y |" in report
+    keyed = N.lookup_report(0x11111111, [], xor_key=0x01010101)
+    assert "Looked up as 0x10101010 (XOR key 0x01010101)." in keyed and "0 match(es)." in keyed
+    assert "| Name" not in keyed
+    monkeypatch.setattr(N, "MAX_REPORT_ROWS", 2)
+    assert "1 more match(es) not shown." in N.lookup_report(1, matches)
+
+
+def test_corpus_report(monkeypatch):
+    modules = [("kernel32.dll", ["A", "B"]), ("w|s.dll", ["C"])]
+    report = N.corpus_report(modules, "/home/u/bn/hashforge/user`exports.json.gz")
+    assert "Stored in `/home/u/bn/hashforge/userexports.json.gz`." in report
+    assert "2 module(s), 3 export name(s)." in report
+    assert "| kernel32.dll | 2 |" in report and "| w\\|s.dll | 1 |" in report
+    empty = N.corpus_report([])
+    assert "Stored in" not in empty and "0 module(s), 0 export name(s)." in empty and "| Module" not in empty
+    monkeypatch.setattr(N, "MAX_REPORT_ROWS", 1)
+    assert "1 more module(s) not shown." in N.corpus_report(modules)

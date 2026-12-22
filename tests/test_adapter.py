@@ -742,3 +742,97 @@ def test_scan_warns_when_a_segment_reaches_the_hit_cap(monkeypatch):
 def test_complete_scan_is_not_truncated():
     bv, _ = _table_view()
     assert not adapter.scan_view(bv, resolver()).truncated
+
+
+# --------------------------------------------------------------------------- unaligned tables
+
+def _unaligned_view(session_id=51):
+    hashes = [A.ror13(name) for name in ("LoadLibraryA", "GetProcAddress", "VirtualAlloc")]
+    data = bytearray(0x80)
+    struct.pack_into("<3I", data, 0x23, *hashes)  # packed at an odd offset, as in shellcode
+    return bn.BinaryView(bytes(data), start=0x500000, session_id=session_id), hashes
+
+
+def test_unaligned_tables_are_found_only_when_asked_for():
+    bv, hashes = _unaligned_view()
+    assert adapter.scan_view(bv, resolver(), word_sizes=(4,)).tables == []
+    assert bv.comments == {}
+    result = adapter.scan_view(bv, resolver(), word_sizes=(4,), unaligned=True)
+    assert [(start + hit.offset, hit.count) for start, hit in result.tables] == [(0x500023, 3)]
+    assert [entry.value for entry in result.tables[0][1].entries] == hashes
+    assert sorted(bv.comments) == [0x500023, 0x500027, 0x50002B]
+    assert result.comments == 3 and not result.truncated
+
+
+def test_unaligned_scan_keeps_aligned_tables_and_progress_totals(monkeypatch):
+    monkeypatch.setattr(scanner, "POLL_WORDS", 16)
+    bv, _ = _table_view()
+    aligned = adapter.scan_view(bv, resolver())
+    bv2, _ = _table_view()
+    seen = []
+    unaligned = adapter.scan_view(bv2, resolver(), unaligned=True, progress=lambda done, total: seen.append((done, total)))
+    as_tuples = lambda result: [(start + hit.offset, hit.count, hit.word_size) for start, hit in result.tables]  # noqa: E731
+    assert set(as_tuples(aligned)) <= set(as_tuples(unaligned))
+    assert seen and all(total == 0x200 * 2 for _, total in seen)
+    done = [value for value, _ in seen]
+    assert done == sorted(done) and done[-1] == 0x200 * 2 and max(done) <= 0x200 * 2
+
+
+# --------------------------------------------------------------------------- per-view state locks
+
+def test_state_lock_is_shared_per_view_and_separate_between_views():
+    first = make_view(session_id=61)
+    same = make_view(session_id=61)
+    other = make_view(session_id=62)
+    lock = adapter.state_lock(first)
+    assert adapter.state_lock(same) is lock
+    assert adapter.state_lock(other) is not lock
+
+
+def test_a_long_task_on_one_view_does_not_block_another_view():
+    names = ("LoadLibraryA", "GetProcAddress", "VirtualAlloc")
+    bv = make_view(session_id=63)
+    func = bv.add_function(0x401000, "f", [(push(LLA), 0x401000)])
+    data = bytearray(0x40)
+    struct.pack_into("<3I", data, 0x10, *(A.ror13(name) for name in names))
+    other = bn.BinaryView(bytes(data), start=0x500000, session_id=64)
+    entered = threading.Event()
+    release = threading.Event()
+    original = func.set_comment_at
+
+    def blocking_set_comment_at(address, text):
+        entered.set()
+        assert release.wait(30)
+        original(address, text)
+
+    func.set_comment_at = blocking_set_comment_at
+    errors = []
+    results = {}
+
+    def run(key, action):
+        try:
+            results[key] = action()
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    first = threading.Thread(target=run, args=("resolve", lambda: adapter.resolve_functions(bv, [func], resolver())))
+    first.start()
+    try:
+        assert entered.wait(30)  # the first view's annotate phase holds its state lock
+        second = threading.Thread(
+            target=run, args=("scan", lambda: adapter.scan_view(other, resolver(), word_sizes=(4,)))
+        )
+        second.start()
+        second.join(30)
+        assert not second.is_alive()  # finished while the first view's task was still blocked
+        assert first.is_alive()
+        assert len(results["scan"].tables) == 1 and results["scan"].comments == 3
+        cleared = threading.Thread(target=run, args=("clear", lambda: adapter.clear_annotations(other)))
+        cleared.start()
+        cleared.join(30)
+        assert not cleared.is_alive() and results["clear"] == 3
+    finally:
+        release.set()
+        first.join(30)
+    assert errors == [] and not first.is_alive()
+    assert results["resolve"].comments == 1

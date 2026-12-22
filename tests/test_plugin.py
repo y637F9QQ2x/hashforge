@@ -818,3 +818,169 @@ def test_cmd_import_folder_reports_unreadable_export_names(env, tmp_path):
     assert any("3 export name(s) could not be read" in m for m in _messages("warn"))
     assert any("(0 file(s) skipped, 3 export name(s) could not be read)" in m for m in _messages("info"))
 
+
+
+# --------------------------------------------------------------------------- reviewed additions
+
+def test_scan_unaligned_setting(env):
+    assert env.read_config().scan_unaligned is False
+    data = bytearray(0x80)
+    struct.pack_into("<3I", data, 0x21, *(A.ror13(name) for name in ("LoadLibraryA", "GetProcAddress", "connect")))
+    bv = bn.BinaryView(bytes(data), start=0x500000, session_id=41)
+    assert env.cmd_scan_tables(bv).outcome.tables == []
+    _set("hashforge.scanUnaligned", True)
+    assert env.read_config().scan_unaligned is True
+    task = env.cmd_scan_tables(bv)
+    assert [(start + hit.offset, hit.count) for start, hit in task.outcome.tables] == [(0x500021, 3)]
+    assert bv.get_comment_at(0x500025).startswith(f"{MARKER} 0x")
+
+
+def test_resolve_logs_and_reports_constants_per_algorithm(env):
+    bn.UI_ENABLED = True
+    bv, _ = _view()
+    env.cmd_resolve_all(bv)
+    assert "constants per algorithm: ror13_additive 2" in _messages("info")
+    assert "| ror13_additive | 2 |" in bv.reports[0][1]
+
+
+def test_cmd_lookup_value_lists_every_match(env):
+    bn.UI_ENABLED = True
+    modules = [(f"mod{i}.dll", ["LoadLibraryA"]) for i in range(10)]
+    _write_user_corpus(env, SMALL_CORPUS + modules)
+    bv, _ = _view()
+    bn.queue_response("text_line", b"0xEC0E4E8E")
+    task = env.cmd_lookup_value(bv)
+    assert task.error is None and task.can_cancel
+    labels = [label for _, label in task.outcome]
+    assert len(labels) == 11 and "kernel32.dll!LoadLibraryA" in labels and "mod9.dll!LoadLibraryA" in labels
+    assert all(algorithm == "ror13" for algorithm, _ in task.outcome)  # more than the resolver's cap of 8
+    assert bv.reports[-1][0] == "HashForge: hash lookup" and "11 match(es)." in bv.reports[-1][1]
+    assert any(m.startswith("0xec0e4e8e: 11 match(es): ") for m in _messages("info"))
+
+
+def test_cmd_lookup_value_applies_the_settings(env):
+    bv, _ = _view()
+    _set("hashforge.xorKey", "0x01010101")
+    bn.queue_response("text_line", str(LLA ^ 0x01010101))
+    assert env.cmd_lookup_value(bv).outcome == [("ror13_additive", "kernel32.dll!LoadLibraryA")]
+    _set("hashforge.xorKey", "")
+    _set("hashforge.algorithms", ["ror13"])  # ror13_additive disabled
+    bn.queue_response("text_line", hex(LLA))
+    assert env.cmd_lookup_value(bv).outcome == []
+    assert f"0x{LLA:08x} is not a known hash" in _messages("info")
+    bn.queue_response("text_line", "0xFFFFFFFF")  # an ignored sentinel value
+    assert env.cmd_lookup_value(bv).outcome == []
+
+
+def test_cmd_lookup_value_input_handling(env):
+    bv, _ = _view()
+    assert env.cmd_lookup_value(bv) is None  # dialog cancelled
+    bn.queue_response("text_line", b"  ")
+    assert env.cmd_lookup_value(bv) is None
+    bn.queue_response("text_line", b"0x1g")
+    assert env.cmd_lookup_value(bv) is None
+    assert any("Cannot parse the constant" in m for m in _messages("error"))
+    os.remove(env.user_corpus_path())
+    bn.queue_response("text_line", b"0x10000")
+    assert env.cmd_lookup_value(bv).outcome is None
+    assert env.EMPTY_CORPUS_MESSAGE in _messages("error")
+
+
+def test_cmd_corpus_summary(env):
+    bn.UI_ENABLED = True
+    bv, _ = _view()
+    task = env.cmd_corpus_summary(bv)
+    assert task.error is None and task.outcome == decode_exports(_read_bytes(env.user_corpus_path()))
+    title, report = bv.reports[-1][:2]
+    assert title == "HashForge: user corpus"
+    assert "2 module(s), 4 export name(s)." in report and "| kernel32.dll | 3 |" in report
+    assert any(m.endswith(": 2 module(s), 4 export name(s)") for m in _messages("info"))
+    with open(env.user_corpus_path(), "wb") as handle:
+        handle.write(b"corrupt")
+    assert env.cmd_corpus_summary(bv).outcome is None
+    assert any("Could not read the user corpus" in m for m in _messages("error"))
+    os.remove(env.user_corpus_path())
+    assert env.cmd_corpus_summary(bv).outcome == []
+    bn.USER_DIRECTORY = None
+    assert env.cmd_corpus_summary(bv).outcome == []
+    assert any("(no user directory)" in m for m in _messages("info"))
+
+
+def test_cmd_remove_module(env):
+    config = env.read_config()
+    before = env.CORPUS.lookup(config)[0]
+    assert before.lookup("ror13_additive", LLA) == "kernel32.dll!LoadLibraryA"
+    bn.queue_response("text_line", b" KERNEL32.DLL ")
+    task = env.cmd_remove_module(None)
+    assert task.error is None and task.outcome == 3
+    assert decode_exports(_read_bytes(env.user_corpus_path())) == [("ws2_32.dll", ["connect"])]
+    assert any("removed kernel32.dll (3 export name(s))" in m for m in _messages("info"))
+    lookup = env.CORPUS.lookup(config)[0]
+    assert lookup is not before and lookup.lookup("ror13_additive", LLA) is None
+    stored = _read_bytes(env.user_corpus_path())
+    bn.queue_response("text_line", "kernel32.dll")
+    assert env.cmd_remove_module(None).outcome == 0
+    assert "kernel32.dll is not in the user corpus" in _messages("warn")
+    assert _read_bytes(env.user_corpus_path()) == stored
+
+
+def test_cmd_remove_module_input_and_failures(env):
+    assert env.cmd_remove_module(None) is None  # dialog cancelled
+    bn.queue_response("text_line", b"   ")
+    assert env.cmd_remove_module(None) is None
+    bn.queue_response("text_line", b"bad/name.dll")
+    assert env.cmd_remove_module(None) is None
+    assert any("Invalid module name" in m for m in _messages("error"))
+    with open(env.user_corpus_path(), "wb") as handle:
+        handle.write(b"corrupt")
+    bn.queue_response("text_line", b"kernel32.dll")
+    assert env.cmd_remove_module(None).outcome == 0
+    assert _read_bytes(env.user_corpus_path()) == b"corrupt"
+    assert any("Could not update the user corpus" in m for m in _messages("error"))
+    bn.USER_DIRECTORY = None
+    bn.queue_response("text_line", b"kernel32.dll")
+    assert env.cmd_remove_module(None).outcome == 0
+    assert any("there is no user corpus" in m for m in _messages("error"))
+
+
+def test_cmd_clear_corpus_needs_confirmation(env):
+    before = _read_bytes(env.user_corpus_path())
+    assert env.cmd_clear_corpus(None) is None  # not confirmed (the dialog returned OK, not Yes)
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.NoButton)
+    assert env.cmd_clear_corpus(None) is None
+    assert _read_bytes(env.user_corpus_path()) == before
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.YesButton)
+    task = env.cmd_clear_corpus(None)
+    assert task.error is None and task.outcome == 4
+    assert decode_exports(_read_bytes(env.user_corpus_path())) == []
+    assert any("cleared the user corpus" in m and "(4 export name(s) removed)" in m for m in _messages("info"))
+    lookup, warnings = env.CORPUS.lookup(env.read_config())
+    assert warnings == [] and len(lookup) == 0
+    # the corpus commands still work on the cleared corpus
+    bv = bn.BinaryView(b"", filename="lib.dll")
+    bv.add_symbol(bn.CoreSymbol(bn.SymbolType.FunctionSymbol, 0x1000, "Exported"))
+    assert env.cmd_add_exports(bv).outcome == 1
+
+
+def test_cmd_clear_corpus_failures(env):
+    os.remove(env.user_corpus_path())
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.YesButton)
+    assert env.cmd_clear_corpus(None).outcome == 0  # nothing to clear; no file is created
+    assert not os.path.exists(env.user_corpus_path())
+    with open(env.user_corpus_path(), "wb") as handle:
+        handle.write(b"corrupt")
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.YesButton)
+    assert env.cmd_clear_corpus(None).outcome == 0
+    assert _read_bytes(env.user_corpus_path()) == b"corrupt"
+    assert any("Could not clear the user corpus" in m for m in _messages("error"))
+
+
+def test_cmd_identify_reports_a_custom_algorithm_entry(env):
+    bn.UI_ENABLED = True
+    bv, _ = _view()
+    bn.queue_response("text_line", f"LoadLibraryA=0x{A.ror_n('LoadLibraryA', 7):08x}, connect=0x{A.ror_n('connect', 7):08x}")
+    results = env.cmd_identify(bv).outcome
+    assert any(result.algorithm == "ror7_add" for result in results)
+    assert "- `ror7_add: h = ror(h, 7) + c;`" in bv.reports[-1][1]
+    bn.queue_response("text_line", "kernel32.dll!LoadLibraryA=0x0726774C")
+    assert [result.algorithm for result in env.cmd_identify(bv).outcome] == ["ror13_additive"]

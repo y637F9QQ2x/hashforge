@@ -56,7 +56,8 @@ def test_entry_point_registers_under_a_random_package_name():
         names = [command.name for command in bn.PluginCommand.registered]
         assert names == [entry[1] for entry in plugin.COMMANDS]
         assert all(name.startswith("HashForge\\") for name in names)
-        assert len(names) == 8
+        # the 8 original commands plus Look up hash value and the three corpus-management commands
+        assert len(names) == 12
         assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
         assert bn.Settings.rejected == []
         assert len(bn.ConstantRenderer._registered_renderers) == 1

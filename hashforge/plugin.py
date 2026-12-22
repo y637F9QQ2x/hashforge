@@ -15,12 +15,20 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import binaryninja
-from binaryninja import BackgroundTaskThread, BinaryViewType, MessageBoxButtonSet, MessageBoxIcon, PluginCommand, Settings
+from binaryninja import (
+    BackgroundTaskThread,
+    BinaryViewType,
+    MessageBoxButtonResult,
+    MessageBoxButtonSet,
+    MessageBoxIcon,
+    PluginCommand,
+    Settings,
+)
 
 from . import bn_adapter as adapter
 from .core.algorithms import BUILTIN_ALGORITHMS, MASK32, Algorithm, algorithm_names
-from .core.annotate import identify_report, resolution_report, table_report
-from .core.config import parse_custom_algorithms, parse_pairs, parse_xor_key, select_algorithms
+from .core.annotate import algorithm_counts, corpus_report, identify_report, lookup_report, resolution_report, table_report
+from .core.config import parse_custom_algorithms, parse_pairs, parse_u32, parse_xor_key, select_algorithms
 from .core.corpus import (
     MAX_DECOMPRESSED_BYTES,
     MAX_LABELS,
@@ -32,6 +40,7 @@ from .core.corpus import (
     is_valid_export_name,
     merge_exports,
     normalize_module_name,
+    remove_modules,
 )
 from .core.errors import CorpusError, ParseError
 from .core.pe_exports import parse_pe_exports
@@ -55,6 +64,10 @@ __all__ = [
     "cmd_import_folder",
     "cmd_export_database",
     "cmd_clear",
+    "cmd_lookup_value",
+    "cmd_corpus_summary",
+    "cmd_remove_module",
+    "cmd_clear_corpus",
     "COMMANDS",
     "SETTINGS",
     "EMPTY_CORPUS_MESSAGE",
@@ -129,6 +142,11 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "Scan IL constants", "boolean", True,
         "Also inspect Medium Level IL constants, which finds values that are built by more than one instruction.",
     )),
+    ("hashforge.scanUnaligned", _setting(
+        "Scan unaligned tables", "boolean", False,
+        "'Scan data for hash tables' also looks for tables that start at an offset that is not a multiple "
+        "of the word size (packed tables in shellcode). Scanning takes up to eight times longer.",
+    )),
 )
 
 
@@ -150,6 +168,7 @@ class Config:
     inline: bool = True
     scan_il: bool = True
     warnings: Tuple[str, ...] = ()
+    scan_unaligned: bool = False
 
     @property
     def algorithms(self) -> List[Algorithm]:
@@ -207,6 +226,7 @@ def read_config() -> Config:
         inline=bool(get("hashforge.inlineRendering", "get_bool", True)),
         scan_il=bool(get("hashforge.scanIL", "get_bool", True)),
         warnings=tuple(warnings),
+        scan_unaligned=bool(get("hashforge.scanUnaligned", "get_bool", False)),
     )
 
 
@@ -530,6 +550,9 @@ def _resolve(bv: Any, functions_of: Callable[[], Sequence[Any]], title: str) -> 
             f"resolved {len(result.resolved)} constant(s) in {result.functions} function(s), "
             f"{result.comments} comment(s) written{skipped}{suffix}",
         )
+        counts = algorithm_counts(result.resolved)
+        if counts:
+            adapter.log("info", "constants per algorithm: " + ", ".join(f"{name} {count}" for name, count in counts))
         _show(bv, "HashForge: resolved constants", resolution_report("HashForge resolved constants", result.resolved))
         return result
 
@@ -565,6 +588,7 @@ def cmd_scan_tables(bv: Any) -> HashForgeTask:
                 inline=config.inline,
                 should_cancel=lambda: task.cancelled,
                 progress=lambda done, total: task.report(f"scanning for hash tables ({done * 100 // max(total, 1)}%)"),
+                unaligned=config.scan_unaligned,
             )
         except adapter.StoredStateError as exc:
             _stored_state_error(exc)
@@ -768,6 +792,136 @@ def cmd_clear(bv: Any) -> HashForgeTask:
     return _start("clear annotations", work)
 
 
+def cmd_lookup_value(bv: Any) -> Optional[HashForgeTask]:
+    """Ask for a constant and report every name and algorithm it resolves to (no match cap)."""
+    text = _decode_input(
+        binaryninja.get_text_line_input(
+            "Constant to look up (0x-prefixed hex or decimal):", "HashForge: look up hash value"
+        )
+    )
+    if text is None or not text.strip():
+        return None
+    try:
+        value = parse_u32(text, "constant")
+    except ParseError as exc:
+        _error(f"Cannot parse the constant: {exc}")
+        return None
+
+    def work(task: HashForgeTask) -> Optional[List[Tuple[str, str]]]:
+        config = read_config()
+        resolver = _resolver(task, config)
+        if resolver is None:
+            return None
+        # the same policy as resolving (enabled algorithms, XOR key, minimum value), without the match cap
+        enabled = set(resolver.algorithms)
+        found: List[Tuple[str, str]] = []
+        if resolver.resolve(value):  # applies the minimum value and the ignored sentinel values
+            order = {name: index for index, name in enumerate(resolver.algorithms)}
+            found = [item for item in resolver.lookup.matches(value ^ config.xor_key) if item[0] in enabled]
+            found.sort(key=lambda item: order[item[0]])
+        if found:
+            adapter.log("info", f"0x{value:08x}: {len(found)} match(es): " + ", ".join(
+                f"{label} ({algorithm})" for algorithm, label in found[:20]) + (", ..." if len(found) > 20 else ""))
+        else:
+            adapter.log("info", f"0x{value:08x} is not a known hash")
+        _show(bv, "HashForge: hash lookup", lookup_report(value, found, config.xor_key))
+        return found
+
+    return _start("look up hash value", work)
+
+
+def cmd_corpus_summary(bv: Any) -> HashForgeTask:
+    """Report the modules of the user corpus and their export-name counts."""
+
+    def work(task: HashForgeTask) -> Optional[List[ModuleExports]]:
+        path = user_corpus_path()
+        try:
+            with _USER_CORPUS_LOCK:
+                modules = load_user_corpus(path)
+        except (ParseError, OSError) as exc:
+            _error(f"Could not read the user corpus: {exc}")
+            return None
+        names = sum(len(exports) for _, exports in modules)
+        adapter.log("info", f"user corpus {path or '(no user directory)'}: {len(modules)} module(s), {names} export name(s)")
+        _show(bv, "HashForge: user corpus", corpus_report(modules, path or ""))
+        return modules
+
+    return _start("show corpus summary", work)
+
+
+def _rewrite_user_corpus(change: Callable[[List[ModuleExports]], List[ModuleExports]]) -> Tuple[str, int]:
+    """Apply ``change`` to the stored user corpus; returns the path and the export names removed."""
+    with _USER_CORPUS_LOCK:
+        path = user_corpus_path()
+        if path is None:
+            raise ParseError("Binary Ninja reported no user directory; there is no user corpus")
+        existing = load_user_corpus(path)
+        before = sum(len(names) for _, names in existing)
+        changed = change(existing)
+        if changed is not existing and os.path.isfile(path):  # an unchanged or missing corpus is not written
+            save_user_corpus(path, changed)
+        CORPUS.invalidate()
+        return path, before - sum(len(names) for _, names in changed)
+
+
+def cmd_remove_module(bv: Any) -> Optional[HashForgeTask]:
+    """Remove one module (by file name) and its export names from the user corpus."""
+    text = _decode_input(
+        binaryninja.get_text_line_input("Module to remove from the user corpus (e.g. kernel32.dll):", "HashForge: remove module")
+    )
+    if text is None or not text.strip():
+        return None
+    module = normalize_module_name(text)
+    if module is None:
+        _error(f"Invalid module name: {text.strip()[:80]!r}")
+        return None
+
+    def work(task: HashForgeTask) -> int:
+        removed: List[str] = []
+
+        def change(modules: List[ModuleExports]) -> List[ModuleExports]:
+            kept, gone = remove_modules(modules, [module])
+            removed.extend(gone)
+            return kept if gone else modules
+
+        try:
+            path, names = _rewrite_user_corpus(change)
+        except (ParseError, OSError) as exc:
+            _error(f"Could not update the user corpus: {exc}")
+            return 0
+        if not removed:
+            adapter.log("warn", f"{module} is not in the user corpus")
+            return 0
+        adapter.log("info", f"removed {module} ({names} export name(s)) from {path}")
+        return names
+
+    return _start("remove module from corpus", work)
+
+
+def cmd_clear_corpus(bv: Any) -> Optional[HashForgeTask]:
+    """After a confirmation, remove every module and export name from the user corpus."""
+    answer = binaryninja.show_message_box(
+        TITLE,
+        "Remove every module and export name from the HashForge user corpus? "
+        "Hash databases listed in 'hashforge.extraDatabases' are not changed.",
+        MessageBoxButtonSet.YesNoButtonSet,
+        MessageBoxIcon.QuestionIcon,
+    )
+    if answer != MessageBoxButtonResult.YesButton:
+        return None
+
+    def work(task: HashForgeTask) -> int:
+        try:
+            path, names = _rewrite_user_corpus(lambda modules: [])
+        except (ParseError, OSError) as exc:
+            _error(f"Could not clear the user corpus: {exc}")
+            return 0
+        adapter.log("info", f"cleared the user corpus {path} ({names} export name(s) removed)")
+        return names
+
+    return _start("clear corpus", work)
+
+
 COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], ...] = (
     ("view", MENU + "Resolve API hashes in all functions",
      "Resolve hashed API constants in every function and annotate them", cmd_resolve_all, _valid_view),
@@ -777,12 +931,20 @@ COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], .
      "Find tables of known API hashes in readable segments", cmd_scan_tables, _valid_view),
     ("view", MENU + "Identify hash algorithm...",
      "Find the algorithm (and XOR/additive key) behind known name=hash samples", cmd_identify, _valid_view),
+    ("view", MENU + "Look up hash value...",
+     "List every name and algorithm a constant resolves to", cmd_lookup_value, _valid_view),
     ("view", MENU + "Corpus\\Add exports of this binary",
      "Add this binary's exported names to the user corpus", cmd_add_exports, _valid_view),
     ("view", MENU + "Corpus\\Import exports from DLL folder...",
      "Add the exported names of every PE file in a folder to the user corpus", cmd_import_folder, _valid_view),
     ("view", MENU + "Corpus\\Export hash database...",
      "Write the hash lookup for the enabled algorithms to a .json.gz file", cmd_export_database, _valid_view),
+    ("view", MENU + "Corpus\\Show corpus summary",
+     "List the modules of the user corpus and their export-name counts", cmd_corpus_summary, _valid_view),
+    ("view", MENU + "Corpus\\Remove module...",
+     "Remove one module and its export names from the user corpus", cmd_remove_module, _valid_view),
+    ("view", MENU + "Corpus\\Clear corpus...",
+     "Remove every module and export name from the user corpus", cmd_clear_corpus, _valid_view),
     ("view", MENU + "Clear HashForge annotations",
      "Remove HashForge comment lines and stored state from this binary", cmd_clear, _valid_view),
 )
