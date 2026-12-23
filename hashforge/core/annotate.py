@@ -197,20 +197,31 @@ def table_report(title: str, hits: Sequence[Tuple[int, TableHit]], truncated: bo
 
 
 def algorithm_counts(rows: Sequence[ResolvedRef]) -> List[Tuple[str, int]]:
-    """Constants per algorithm (counted once per algorithm that explains them), most hits first."""
+    """Constants per algorithm (counted once per algorithm that explains them), most hits first.
+
+    A :class:`Matches` tuple cut to the resolver's match cap still names the
+    algorithms of the matches it left out, so they are counted too.
+    """
     counts: dict = {}
     for row in rows:
-        for algorithm in dict.fromkeys(match.algorithm for match in row.matches):
+        shown = [match.algorithm for match in row.matches]
+        for algorithm in dict.fromkeys(shown + list(getattr(row.matches, "algorithms", ()))):
             counts[algorithm] = counts.get(algorithm, 0) + 1
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
 
 
-def lookup_report(value: int, matches: Sequence[Tuple[str, str]], xor_key: int = 0) -> str:
-    """Markdown list of every ``(algorithm, label)`` pair a value resolves to (no cap but the row limit)."""
+def lookup_report(value: int, matches: Sequence[Tuple[str, str]], xor_key: int = 0, filtered: str = "") -> str:
+    """Markdown list of every ``(algorithm, label)`` pair a value resolves to (no cap but the row limit).
+
+    ``filtered`` names the policy (minimum value, ignored sentinel) that keeps
+    the listed matches from being reported when resolving.
+    """
     lines = [f"# HashForge lookup of 0x{value:08x}", ""]
     if xor_key:
         lines += [f"Looked up as 0x{value ^ xor_key:08x} (XOR key 0x{xor_key:08x}).", ""]
     lines += [f"{len(matches)} match(es).", ""]
+    if matches and filtered:
+        lines += [f"Filtered: {_cell(filtered)}; these matches are not reported when resolving.", ""]
     if matches:
         lines += ["| Name | Algorithm |", "|---|---|"]
         lines += [f"| {_cell(label)} | {_cell(algorithm)} |" for algorithm, label in matches[:MAX_REPORT_ROWS]]

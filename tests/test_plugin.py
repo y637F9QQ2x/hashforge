@@ -984,3 +984,21 @@ def test_cmd_identify_reports_a_custom_algorithm_entry(env):
     assert "- `ror7_add: h = ror(h, 7) + c;`" in bv.reports[-1][1]
     bn.queue_response("text_line", "kernel32.dll!LoadLibraryA=0x0726774C")
     assert [result.algorithm for result in env.cmd_identify(bv).outcome] == ["ror13_additive"]
+
+
+def test_cmd_lookup_value_reports_matches_filtered_by_the_policy(env):
+    bn.UI_ENABLED = True
+    bv, _ = _view()
+    _set("hashforge.minValue", 0x10000000)  # LLA (0x0726774c) is below it
+    bn.queue_response("text_line", hex(LLA))
+    assert env.cmd_lookup_value(bv).outcome == []  # nothing resolves under the policy
+    report = bv.reports[-1][1]
+    assert "1 match(es)." in report and "| kernel32.dll!LoadLibraryA | ror13_additive |" in report
+    assert f"Filtered: 0x{LLA:08x} is below the minimum value 0x10000000" in report
+    assert f"0x{LLA:08x} is not a known hash" not in _messages("info")
+    assert any(m.startswith(f"0x{LLA:08x}: 1 match(es) filtered out (") for m in _messages("info"))
+    _set("hashforge.minValue", 0)
+    _set("hashforge.xorKey", hex(0xFFFFFFFF ^ LLA))  # the sentinel 0xffffffff looks up LLA
+    bn.queue_response("text_line", "0xFFFFFFFF")
+    assert env.cmd_lookup_value(bv).outcome == []
+    assert "Filtered: 0xffffffff is an ignored sentinel value" in bv.reports[-1][1]

@@ -124,6 +124,7 @@ def test_readme_identify_example_is_explained():
 from _vectors import METASPLOIT_BLOCK_API  # noqa: E402
 from hashforge.core.config import parse_custom_algorithms  # noqa: E402
 from hashforge.core.solver import rotation_hash, split_sample  # noqa: E402
+from hashforge.core.annotate import identify_report  # noqa: E402
 
 
 def _entry_reproduces(result, pairs):
@@ -220,3 +221,20 @@ def test_identification_rotation_descriptions_and_entries():
     assert wide.custom_algorithm() == "ror9_xor_nul_wide: h = ror(h, 9) ^ c; final h = ror(h, 18);"
     upper = Identification("ror3_add_upper", "ror", 3, "add", "upper")
     assert upper.describe() == "ror3_add_upper (h = ror(h, 3) + c, ASCII upper-cased name)"
+
+
+@pytest.mark.parametrize("entry, transform", [
+    ("ror7_add: h = ror(h, 7) + c;", ""),
+    ("ror7_add_upper: h = ror(h, 7) + c;", "upper"),
+    ("ror7_xor_nul: h = ror(h, 7) ^ c; final h = ror(h, 7);", ""),
+])
+def test_identify_does_not_repeat_a_custom_algorithm_with_the_generated_name(entry, transform):
+    customs, errors = parse_custom_algorithms([entry], reserved=set(A.algorithm_names()))
+    assert errors == [] and len(customs) == 1
+    name = customs[0].name
+    hasher = customs[0].name_hasher()
+    pairs = [(sample, hasher(sample.encode())) for sample in NAMES[:3]]
+    results = identify(pairs, SINGLE_INPUT + customs)
+    assert [result for result in results if result.algorithm == name] == [Identification(name, "plain")]
+    report = identify_report(pairs, results)
+    assert f"- `{name}:" not in report  # no paste-ready entry whose name is already taken

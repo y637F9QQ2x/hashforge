@@ -241,3 +241,12 @@ def test_record_keeps_the_counts_of_capped_matches():
     assert state.inline_labels()[0x12345678] == "m!f0 (+29)"
     # the saved text is unchanged by the counts
     assert ResolvedState.from_json(state.to_json()).values[0x12345678] == tuple(capped)
+
+
+def test_record_keeps_the_algorithms_of_capped_matches():
+    from hashforge.core.resolver import Matches
+
+    capped = Matches([Match("a", "m.dll!f0")], total=3, labels=3, algorithms=["a", "b", "c"])
+    state = ResolvedState()
+    assert state.record(0x12345678, capped)
+    assert state.values[0x12345678].algorithms == ("a", "b", "c")

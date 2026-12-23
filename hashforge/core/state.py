@@ -94,7 +94,7 @@ class ResolvedState:
         if not kept:
             return False
         if isinstance(matches, Matches):  # keep the counts of the matches the resolver left out (not saved)
-            kept = Matches(kept, matches.total, matches.labels)
+            kept = Matches(kept, matches.total, matches.labels, matches.algorithms)
         old = self.values.get(value)
         if old == kept:
             if isinstance(kept, Matches):

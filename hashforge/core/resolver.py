@@ -62,17 +62,28 @@ class Matches(Tuple[Match, ...]):
     """The matches of one constant (a plain tuple otherwise), possibly cut to ``max_matches``.
 
     ``total`` counts every match and ``labels`` every distinct label, also
-    those left out of the tuple, so annotations can report them.
+    those left out of the tuple, so annotations can report them;
+    ``algorithms`` lists every distinct algorithm (first-seen order), also
+    those of the matches left out.
     """
 
     total: int
     labels: int
+    algorithms: Tuple[str, ...]
 
-    def __new__(cls, matches: Iterable[Match] = (), total: Optional[int] = None, labels: Optional[int] = None) -> "Matches":
+    def __new__(
+        cls,
+        matches: Iterable[Match] = (),
+        total: Optional[int] = None,
+        labels: Optional[int] = None,
+        algorithms: Optional[Iterable[str]] = None,
+    ) -> "Matches":
         self = super().__new__(cls, matches)  # type: ignore[arg-type]
         self.total = max(len(self), len(self) if total is None else total)
         distinct = len({match.label for match in self})
         self.labels = max(distinct, distinct if labels is None else labels)
+        # never fewer than the tuple holds
+        self.algorithms = tuple(dict.fromkeys([match.algorithm for match in self] + list(algorithms or ())))
         return self
 
     @property
@@ -160,7 +171,12 @@ class Resolver:
             return ()
         found.sort(key=lambda match: self._order[match.algorithm])
         # the result keeps the full counts, so annotations do not understate the collisions
-        result = Matches(found[: self.max_matches], len(found), len({match.label for match in found}))
+        result = Matches(
+            found[: self.max_matches],
+            len(found),
+            len({match.label for match in found}),
+            [match.algorithm for match in found],
+        )
         if len(self._cache) >= self._cache_size:
             self._cache.clear()
         self._cache[observed] = result  # only hits are cached; misses are cheap

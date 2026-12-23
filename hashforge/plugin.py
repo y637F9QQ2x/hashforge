@@ -44,7 +44,7 @@ from .core.corpus import (
 )
 from .core.errors import CorpusError, ParseError
 from .core.pe_exports import parse_pe_exports
-from .core.resolver import DEFAULT_MIN_VALUE, Resolver
+from .core.resolver import DEFAULT_MIN_VALUE, IGNORED_VALUES, Resolver
 from .core.solver import identify
 from .fileio import MAX_DIRECTORY_FILES, atomic_write, list_pe_files, read_capped
 
@@ -814,17 +814,25 @@ def cmd_lookup_value(bv: Any) -> Optional[HashForgeTask]:
             return None
         # the same policy as resolving (enabled algorithms, XOR key, minimum value), without the match cap
         enabled = set(resolver.algorithms)
-        found: List[Tuple[str, str]] = []
-        if resolver.resolve(value):  # applies the minimum value and the ignored sentinel values
-            order = {name: index for index, name in enumerate(resolver.algorithms)}
-            found = [item for item in resolver.lookup.matches(value ^ config.xor_key) if item[0] in enabled]
-            found.sort(key=lambda item: order[item[0]])
-        if found:
-            adapter.log("info", f"0x{value:08x}: {len(found)} match(es): " + ", ".join(
-                f"{label} ({algorithm})" for algorithm, label in found[:20]) + (", ..." if len(found) > 20 else ""))
+        order = {name: index for index, name in enumerate(resolver.algorithms)}
+        known = [item for item in resolver.lookup.matches(value ^ config.xor_key) if item[0] in enabled]
+        known.sort(key=lambda item: order[item[0]])
+        filtered = ""
+        found: List[Tuple[str, str]] = known
+        if known and not resolver.resolve(value):  # the minimum value or an ignored sentinel value filters it
+            filtered = (
+                f"0x{value:08x} is an ignored sentinel value" if value in IGNORED_VALUES
+                else f"0x{value:08x} is below the minimum value 0x{resolver.min_value:08x}"
+            )
+            found = []
+        listed = ", ".join(f"{label} ({algorithm})" for algorithm, label in known[:20]) + (", ..." if len(known) > 20 else "")
+        if filtered:
+            adapter.log("info", f"0x{value:08x}: {len(known)} match(es) filtered out ({filtered}): " + listed)
+        elif found:
+            adapter.log("info", f"0x{value:08x}: {len(found)} match(es): " + listed)
         else:
             adapter.log("info", f"0x{value:08x} is not a known hash")
-        _show(bv, "HashForge: hash lookup", lookup_report(value, found, config.xor_key))
+        _show(bv, "HashForge: hash lookup", lookup_report(value, known, config.xor_key, filtered))
         return found
 
     return _start("look up hash value", work)

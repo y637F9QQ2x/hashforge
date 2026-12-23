@@ -223,3 +223,32 @@ def test_corpus_report(monkeypatch):
     assert "Stored in" not in empty and "0 module(s), 0 export name(s)." in empty and "| Module" not in empty
     monkeypatch.setattr(N, "MAX_REPORT_ROWS", 1)
     assert "1 more module(s) not shown." in N.corpus_report(modules)
+
+
+def test_algorithm_counts_include_the_algorithms_past_the_match_cap():
+    from hashforge.core.corpus import CorpusLookup
+    from hashforge.core.resolver import Matches
+
+    # 12 matches: 8 x "a" fill the cap, "b" and "c" are only in the matches left out
+    algorithms = ("a", "b", "c")
+    entries = [(0x55555555, 0, i) for i in range(8)] + [(0x55555555, 1, 8), (0x55555555, 2, 9), (0x55555555, 2, 10)]
+    lookup = CorpusLookup(algorithms, [f"m.dll!f{i}" for i in range(11)], entries)
+    matches = Resolver(lookup, max_matches=8).resolve(0x55555555)
+    assert matches.capped and {match.algorithm for match in matches} == {"a"}
+    assert matches.algorithms == ("a", "b", "c")
+    rows = [ResolvedRef(ConstantRef(0x1000, 0x55555555), matches)]
+    assert N.algorithm_counts(rows) == [("a", 1), ("b", 1), ("c", 1)]
+    section = resolution_report("R", rows).split("## Constants per algorithm", 1)[1]
+    assert "| b | 1 |" in section and "| c | 1 |" in section
+    # a hand-built capped tuple names the extra algorithms; the shown ones are always kept
+    assert Matches([Match("x", "m.dll!f")], total=5, algorithms=["y"]).algorithms == ("x", "y")
+    assert Matches([Match("x", "m.dll!f")]).algorithms == ("x",)
+
+
+def test_lookup_report_marks_filtered_matches():
+    matches = [("ror13", "kernel32.dll!LoadLibraryA")]
+    report = N.lookup_report(0x1234, matches, filtered="0x00001234 is below the minimum value 0x00010000")
+    assert "1 match(es)." in report and "| kernel32.dll!LoadLibraryA | ror13 |" in report
+    assert "Filtered: 0x00001234 is below the minimum value 0x00010000; these matches are not reported" in report
+    assert "Filtered" not in N.lookup_report(0x1234, matches)
+    assert "Filtered" not in N.lookup_report(0x1234, [], filtered="ignored")

@@ -249,8 +249,9 @@ def _identify_rotations(checked: Sequence[Tuple[bytes, int]], plain: Iterable[st
                     if not terminator and combine == "add":
                         if f"ror{n}" + (f"_{transform}" if transform else "") in explained:
                             continue  # already explained by the named built-in
+                    name = _rotation_name(n, combine, transform, terminator)
+                    if name in explained:
+                        continue  # an algorithm with this name (e.g. a custom one) already matched
                     if all(rotation_hash(data, n, combine, extra) == value for data, value in forms[1:]):
-                        found.append(Identification(
-                            _rotation_name(n, combine, transform, terminator), "ror", n, combine, transform, terminator,
-                        ))
+                        found.append(Identification(name, "ror", n, combine, transform, terminator))
     return found
