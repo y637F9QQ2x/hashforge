@@ -9,9 +9,9 @@ resolved name next to the constant in decompiled code, for example:
 eax = sub_401000(0x726774c /* kernel32!LoadLibraryA */);
 ```
 
-HashForge computes the hashes itself, from export names that you add from DLLs
-on your own system, and never accesses the network.
-It ships no export names of its own (see
+HashForge computes the hashes itself, from export names that you
+add from DLLs on your own system, and never accesses the
+network. It ships no export names of its own (see
 [Corpus and data files](#corpus-and-data-files)).
 
 ## Contents
@@ -44,8 +44,8 @@ Pseudo C) show the constant as `0x726774c /* kernel32!LoadLibraryA */`, drawn
 through Binary Ninja's constant renderer API. Only values resolved in the same
 binary are rendered this way.
 
-A hash table, for the scanner, is a run of at least three consecutive, distinct
-known hashes in a readable segment, stored as 32-bit words or as 64-bit words
+The table scanner looks in readable segments for runs of at least three
+consecutive, distinct known hashes, stored as 32-bit words or as 64-bit words
 whose upper half is zero, at offsets that are a multiple of the word size
 (optionally at every byte offset).
 
@@ -74,7 +74,8 @@ all annotations of one command form a single undo step.
 
 Install from the Extension Manager (`Plugins > Manage Extensions`). To install
 manually, copy or clone this repository into the Binary Ninja user plugin
-folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja. The name of the folder does not matter.
+folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja. The name
+of the folder does not matter.
 
 ## Usage
 
@@ -218,9 +219,9 @@ the log. Invalid entries are reported in the log and ignored.
   `Corpus > Export hash database...` and loaded through
   `hashforge.extraDatabases`. It maps every hash of every algorithm to
   `module!export`, keeping all names, in their original order, when two
-  collide. A user corpus or hash database
-  holds names read from the DLLs you imported; whether you may share such a
-  file with others depends on where those DLLs came from.
+  collide. A user corpus or hash database holds names read from the DLLs you
+  imported; whether you may share such a file with others depends on where
+  those DLLs came from.
 - Per-binary state: stored as database metadata under the key
   `hashforge.state` (resolved values and the addresses that got a comment).
   If the stored state cannot be read (for example because a newer HashForge
@@ -273,10 +274,10 @@ the log. Invalid entries are reported in the log and ignored.
   built-in algorithms; for a larger corpus it reports the size and writes
   nothing, and enabling fewer algorithms makes the database smaller.
 - Disassembly, Low Level IL and Medium Level IL show the comments but no
-  inline label. In High Level IL, constants that Binary Ninja renders as
-  pointers, or whose expression type is a named type (for example a DWORD
-  typedef) instead of a plain 4- or 8-byte integer, also get only the
-  comment.
+  inline label. In High Level IL and its language views, constants that Binary
+  Ninja renders as pointers, or whose expression type is a named type (for
+  example a DWORD typedef) instead of a plain 4- or 8-byte integer, also get
+  only the comment.
 - HashForge ships no export-name corpus, so nothing resolves until you add
   names with the corpus commands or load a hash database. Earlier releases
   bundled the export names of 67 Windows DLLs; that file was removed because
@@ -318,10 +319,10 @@ replaced by a stub of its Python API (`tests/fake_binaryninja`), so no license
 is required. The suite covers:
 
 - known-answer vectors for every algorithm family: the Metasploit constants
-  for 24 APIs (for example `kernel32.dll!LoadLibraryA = 0x0726774C`), also
-  resolved through a corpus built by the test,
-  `ror13("LoadLibraryA") = 0xEC0E4E8E`, the published FNV and Jenkins test
-  vectors, the CRC-32 check value and a comparison with `zlib.crc32`;
+  for 24 APIs (for example `kernel32.dll!LoadLibraryA = 0x0726774C`), which
+  are also resolved through a corpus built by the test;
+  `ror13("LoadLibraryA") = 0xEC0E4E8E`; the published FNV and Jenkins test
+  vectors; the CRC-32 check value and a comparison with `zlib.crc32`;
 - custom algorithm programs that must equal the built-in algorithms,
   rejection of invalid programs, the step limit, and fuzzing with 2,500 random
   sources in each of three generators;
@@ -344,8 +345,8 @@ is required. The suite covers:
   tasks, comments, undo grouping, metadata, the constant renderer, and
   registration of the folder under a random package name;
 - static rules: relative imports only, a standard-library-only core that does
-  no file access, Python 3.10 compatible syntax, and the absence of
-  `eval`/`exec` calls, network or process modules, and data files in the
+  no file access, Python 3.10 compatible syntax, neither `eval`/`exec` calls
+  nor network or process modules in the package, and no data files in the
   package or the tests (every test input is generated by the tests);
 - `plugin.json` fields and the license text.
 
