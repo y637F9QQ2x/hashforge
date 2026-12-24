@@ -60,7 +60,7 @@ def test_errors_use_the_callers_class(monkeypatch):
 
 
 def _reference_count(text: str) -> int:
-    """Left-to-right scan, one character at a time (slow, obviously correct).
+    """Left-to-right scan, one character at a time (slow but simple).
 
     A backslash followed by a backslash or a quote is an escape (both characters are skipped);
     every other quote toggles between inside and outside a string.

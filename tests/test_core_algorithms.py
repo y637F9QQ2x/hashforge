@@ -64,8 +64,8 @@ def _djb2_reference(data: bytes) -> int:
 
 
 def test_djb2_known_vector_verified_independently():
-    # The specification listed 0x0002B606, which is not djb2("hello"): the
-    # unbounded computation gives 210714636441, i.e. 0x0F923099 mod 2**32.
+    # 0x0002B606 is not djb2("hello"): the unbounded computation gives
+    # 210714636441, i.e. 0x0F923099 mod 2**32.
     assert _djb2_reference(b"hello") == 0x0F923099
     assert A.djb2(b"hello") == 0x0F923099
     assert A.djb2(b"") == 5381

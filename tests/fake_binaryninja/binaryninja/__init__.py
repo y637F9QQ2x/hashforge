@@ -752,7 +752,7 @@ class Function:
 
 
 class BinaryView:
-    """``bytearray``-backed view (the spec's FakeBinaryView)."""
+    """``bytearray``-backed stand-in for ``BinaryView``."""
 
     def __init__(self, data: bytes = b"", start: int = 0, filename: str = "sample.bin", session_id: int = 1,
                  address_size: int = 4, segments: Optional[List[Segment]] = None,

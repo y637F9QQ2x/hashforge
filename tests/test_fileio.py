@@ -137,5 +137,5 @@ def test_list_pe_files_order_does_not_depend_on_the_file_system(monkeypatch, ord
 
 
 def test_directory_cap_fits_a_windows_system_folder():
-    # System32 of Windows 11 (build 26300) holds 4,348 files with PE extensions
+    # A Windows 11 System32 folder holds more than 4,000 files with PE extensions
     assert fileio.MAX_DIRECTORY_FILES >= 8192
